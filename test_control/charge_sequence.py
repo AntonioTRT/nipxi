@@ -128,6 +128,8 @@ import time
 import config.devices as dev_cfg
 from config.settings import Settings
 from hardware.temperature import NTCPresence, classify_ntc_presence, ntc_voltage_to_celsius
+from utils.errors import NTCLossError
+from utils.test_options import NTCLossTracker, resolve_eoc_voltage_source, resolve_ntc_loss_policy, select_eoc_voltage
 from test_control.battery_diagnostics import charge_transition_suggests_battery_removed
 from test_control.battery_operation_sequence import BatteryOperationSequence, _ChargeDischargeStats
 from test_control.safety_monitor import SafetyMonitor
@@ -198,6 +200,11 @@ class ChargeSequence(BatteryOperationSequence):
 
         current_a = test_setpoints["charge_current_a"]
         voltage_limit_v = test_setpoints["charge_voltage_v"]
+        # Optional decision-strategy keys (utils/test_options.py); defaults reproduce the
+        # behavior from before they existed: EOC from the DMM, NTC loss only warned about.
+        eoc_source = resolve_eoc_voltage_source(test_setpoints)
+        ntc_policy, ntc_max_consecutive = resolve_ntc_loss_policy(test_setpoints, self.s)
+        ntc_loss = NTCLossTracker(ntc_policy, ntc_max_consecutive)
         self.safety.set_battery_limits(battery_cfg)
         last_ntc_state = None  # throttles repeated NTC-fault/absent event_log noise to one entry per transition
 
@@ -406,10 +413,12 @@ class ChargeSequence(BatteryOperationSequence):
                         t_c = None
                         presence = None
                         ntc_v = None
+                        ntc_ok = None   # None = NTC not monitored this sample (see NTCLossTracker)
                         if self.daq is not None and ntc_channel is not None:
                             try:
                                 ntc_v = self.daq.read_channel(ntc_channel)
                                 presence = classify_ntc_presence(ntc_v)
+                                ntc_ok = presence == NTCPresence.PRESENT
                                 if presence == NTCPresence.PRESENT:
                                     t_c = ntc_voltage_to_celsius(ntc_v)
                                 elif presence != last_ntc_state:
@@ -420,6 +429,7 @@ class ChargeSequence(BatteryOperationSequence):
                                     )
                                 last_ntc_state = presence
                             except DAQError as e:
+                                ntc_ok = False
                                 if last_ntc_state != "fault":
                                     self.storage.log_event(
                                         level="WARNING", source="charge_battery",
@@ -427,6 +437,13 @@ class ChargeSequence(BatteryOperationSequence):
                                         message=f"NTC read failed -- {e}",
                                     )
                                 last_ntc_state = "fault"
+
+                        # NTC loss policy -- never aborts with the default "warn" policy.
+                        if ntc_loss.update(ntc_ok):
+                            raise NTCLossError(
+                                f"Channel {channel}: NTC lost for {ntc_loss.consecutive_bad} consecutive "
+                                f"samples (ntc_loss_policy={ntc_loss.policy!r})"
+                            )
 
                         self._frozen_check_samples(
                             v=v, i=i, ntc_v=ntc_v, channel=channel, relay_address=relay_address,
@@ -464,7 +481,8 @@ class ChargeSequence(BatteryOperationSequence):
                         # over many prior samples, is accepted normally; an
                         # abrupt one-sample jump from still-CC-phase current
                         # is treated as a safety violation instead of a pass.
-                        if v >= voltage_limit_v and abs(i) <= self.s.CHARGE_CUTOFF_A:
+                        if select_eoc_voltage(eoc_source, v, smu_reading["voltage_v"]) >= voltage_limit_v \
+                                and abs(i) <= self.s.CHARGE_CUTOFF_A:
                             if charge_transition_suggests_battery_removed(
                                 prev_v=prev_v, prev_i=prev_i, v=v, i=i,
                                 current_a=current_a, voltage_limit_v=voltage_limit_v,

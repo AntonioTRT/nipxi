@@ -708,13 +708,15 @@ BATTERY_GROUPS = {
         "daq":            "MAIN_DAQ",
         # battery_type: HUB, not SB -- the battery currently under test on
         # B1 is not an SB cell (SB's declared 160 mAh capacity does not
-        # match it); HUB's declared 1.05 Ah/1050 mAh profile does. Changed
-        # from "SB" -- see docs/architecture.md Section 59 for the full
-        # before/after comparison and validation re-check. HUB's own
-        # max_charge_current_a was raised to 1.5 A (see BATTERY_CONFIGS
-        # above) specifically to accommodate this group's current 1.0 A
-        # validation setpoint below -- see docs/architecture.md "B1
-        # Validation Update: 1.0 A / 4.0 V".
+        # match it); HUB's profile (BATTERY_CONFIGS["HUB"]["capacity_ah"] =
+        # 3.05 today; it was 1.05 Ah/1050 mAh when this choice was made)
+        # does. Changed from "SB" -- see docs/architecture.md Section 59
+        # for the full before/after comparison and validation re-check.
+        # HUB's max_charge_current_a was temporarily raised to 1.5 A for
+        # this group's 1.0 A validation setpoint below (see docs/
+        # architecture.md "B1 Validation Update: 1.0 A / 4.0 V"); it is now
+        # the real datasheet figure, 2.0 A (BATTERY_CONFIGS["HUB"]
+        # above), so the 1.0 A setpoint needs no exception.
         "battery_type":   "HUB",
         # TEMPORARY -- battery sense-routing deployment, first physical
         # instance (see docs/architecture.md "SenseRouter Deployment:
@@ -741,15 +743,16 @@ BATTERY_GROUPS = {
         # (see docs/architecture.md "B1 Validation Update: 1.0 A / 4.0 V"
         # for the full review, the wiring-resistance analysis behind the
         # expected-behavior note below, and the explicit operator
-        # confirmation that raised HUB's own max_charge_current_a ceiling
-        # to allow this). Supersedes the earlier 0.5 A / 3.7 V first-run
+        # confirmation that temporarily raised HUB's own max_charge_current_a
+        # ceiling to 1.5 A to allow this -- since superseded by the real
+        # datasheet value, 2.0 A). Supersedes the earlier 0.5 A / 3.7 V first-run
         # recipe. charge_timeout_s/discharge_timeout_s use the
         # config-driven validation-timeout override (docs/architecture.md
         # "Configurable Validation Timeout") -- remove all four
         # VALIDATION-ONLY keys before any production use of this group.
         "test_setpoints": {
             "charge_current_a":    1.0,    # <= AUX_SMU_1 max_current_a (1.0), exactly at capability;
-                                            #    <= HUB max_charge_current_a (1.5, raised for this run --
+                                            #    <= HUB max_charge_current_a (2.0, real datasheet figure --
                                             #    see BATTERY_CONFIGS["HUB"] above). EXPECTED BEHAVIOR:
                                             #    given the ~0.8 ohm wiring resistance characterized during
                                             #    the 0.5 A/3.7 V run, this commanded current is well above
@@ -815,8 +818,9 @@ BATTERY_GROUPS = {
             # from the DMM and current from the SMU (see charge_sequence.py/
             # discharge_sequence.py module docstrings' "Telemetry Source
             # Strategy") -- Dev1 is being used for NTC acquisition only
-            # today. Their numeric overlap with daq_ntc_ch below (both
-            # Dev1/ai0-ai7 per position) is therefore not a live conflict;
+            # today. daq_voltage_ch's numeric overlap with daq_ntc_ch below
+            # (both Dev1/ai0-ai7 per position; daq_current_ch is ai8-ai15
+            # and does not overlap) is therefore not a live conflict;
             # do not use this overlap to infer or redesign a future DAQ-
             # voltage/current channel plan -- that is a separate, dedicated
             # rack DAQ, integrated later. See docs/architecture.md Section 58.
@@ -1033,7 +1037,7 @@ ETHERNET_DEVICES = {
         "num_channels":  Settings.RELAY_COUNT,
         "channel_count": Settings.RELAY_COUNT,
     },
-        # Numato Relay Matrix at 169.254.1.202
+    # Numato Relay Matrix at 169.254.1.203
     "MATRIX_NUMATO_203": {
         "type":          "ethernet",
         "driver":        "RELAY32ETHRL00",

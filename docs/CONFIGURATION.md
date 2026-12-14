@@ -55,7 +55,7 @@ These are safety hard limits. The system raises `SafetyViolationError` if any is
 |-----------|---------|------|-------------|
 | `CHARGE_CURRENT_A` | `0.5` | float (A) | Constant-current phase target |
 | `CHARGE_VOLTAGE_V` | `4.2` | float (V) | Constant-voltage phase target |
-| `CHARGE_CUTOFF_A` | `0.05` | float (A) | End-of-charge: CV taper current threshold |
+| `CHARGE_CUTOFF_A` | `0.15` | float (A) | End-of-charge: CV taper current threshold. 0.15 A matches the real HUB datasheet termination threshold (150 mA; was 0.05 A, an unconfirmed placeholder -- `docs/architecture.md` Section 75). Single global constant, no per-battery-type equivalent |
 | `CHARGE_TIMEOUT_S` | `7200` | int (s) | Maximum charge duration before abort |
 
 **Also consumed by SMU Functional Validation** (`test.py::_functional_smu()`, laboratory-only bench check): `CHARGE_VOLTAGE_V` is reused as the validation voltage, `CHARGE_CURRENT_A` as the current-limit/compliance value, and `BAT_VOLTAGE_MAX` (above) as the SMU's source range -- no separate test-voltage configuration exists or is needed. See README.md Section 8.1b and `docs/architecture.md` Section 12.6.
@@ -70,8 +70,7 @@ These are safety hard limits. The system raises `SafetyViolationError` if any is
 | `DISCHARGE_CUTOFF_V` | `3.0` | float (V) | End-of-discharge voltage |
 | `DISCHARGE_TIMEOUT_S` | `7200` | int (s) | Maximum discharge duration before abort |
 
-> **Warning:** `DISCHARGE_CUTOFF_V` (3.0 V) is below `BAT_VOLTAGE_MIN` (3.5 V).
-> The safety monitor triggers on `BAT_VOLTAGE_MIN` first if discharge is still running.
+> **Note:** `DISCHARGE_CUTOFF_V` (3.0 V) is a global fallback *target* and is deliberately below `BAT_VOLTAGE_MIN` (3.5 V, the global safety floor). The effective cutoff is clamped to never go below the active floor (`BAT_VOLTAGE_MIN`, or the selected battery's own `voltage_min_v` -- the floor wins); see `docs/architecture.md` Section 30.
 
 ### Per-group timeout override (validation only)
 
@@ -111,7 +110,7 @@ that group in production, rather than the software silently protecting
 them from a leftover validation setting.
 > Verify these two values match your battery chemistry and update as needed.
 
-### Charge mode (future architecture, not yet active)
+### Charge mode (future architecture; only `CC_CV` is usable today)
 
 **Illustrative only -- not applied to any real group today.** A group's
 `test_setpoints` may optionally declare `charge_mode` (see
@@ -143,9 +142,25 @@ but is currently rejected outright rather than silently ignored):
 },
 ```
 
-### Battery sense routing (future architecture, not yet active)
+### Optional decision-strategy keys in `test_setpoints`
 
-**Illustrative only -- not applied to any real group today.** See
+| Key | Default | Meaning |
+|---|---|---|
+| `eoc_voltage_source` | `"dmm"` | Voltage compared against `charge_voltage_v` for end-of-charge: `"dmm"` or `"smu"` (the SMU's own measured voltage). Safety, polarity, frozen-signal and logging always use the DMM. Unknown value -> `GroupConfigurationError`. See architecture.md Section 88.2 |
+| `ntc_loss_policy` | `Settings.NTC_LOSS_POLICY` | `warn` / `stop_after_n` / `abort` |
+| `ntc_loss_max_consecutive` | `Settings.NTC_LOSS_MAX_CONSECUTIVE` | int >= 1 |
+
+No group declares any of them; absent keys keep the behavior from before they existed.
+
+### System mode: Startup Safety Sweep policy
+
+`ModePolicy.block_startup_on_sweep_fault` (`config/system_mode.py`): PRODUCTION = hard stop after the whole sweep; DEVELOPMENT/VALIDATION = report, acknowledge, continue with the affected SMU/relay matrix/group refused. See architecture.md Section 88.1.
+
+`ModePolicy.allow_limited_workflow` (`config/system_mode.py`): True for DEVELOPMENT/VALIDATION, False for PRODUCTION. With zero ready groups the guided `main.py` runs a limited workflow (steps SKIPPED, exit 2) instead of ending FAILED (exit 1). See architecture.md Section 89.2.
+
+### Battery sense routing (LIVE for B1; every other group is wired directly)
+
+**B1 declares `"sense_channel": 1` in `config/devices.py` and `SENSE_ROUTING = {1: {"relay_matrix": "MATRIX_NUMATO_201", "relay": 1}}` is non-empty today (a TEMPORARY deployment, `docs/architecture.md` Section 73).** The example below is illustrative of the shape. See
 `docs/architecture.md` "Future Architecture: Battery Sense Routing" for
 the full design. A group may optionally declare a logical
 `sense_channel` (a top-level group field, not a `test_setpoints` entry --
@@ -158,17 +173,17 @@ it is a hardware-wiring fact, not a test parameter):
     "dmm": "MAIN_DMM",
     "daq": "MAIN_DAQ",
     "battery_type": "HUB",
-    # Omitted today on every real group -- DMM is wired directly to the
-    # sense path. Once a sense-routing relay module is deployed, adding
-    # this number is the only group-side change needed.
-    # "sense_channel": 1,
+    # Declared by B1 today (routes the DMM through MATRIX_NUMATO_201);
+    # omitted by groups whose DMM is wired directly to the sense path.
+    "sense_channel": 1,
     "test_setpoints": {...},
     "positions": {...},
 },
 ```
 
 The channel number is mapped to a physical relay matrix + relay via
-`config/devices.py::SENSE_ROUTING`, empty today:
+`config/devices.py::SENSE_ROUTING` (only channel 1 is defined today; the
+other entries below are illustrative):
 
 ```python
 SENSE_ROUTING = {
@@ -205,18 +220,42 @@ Behavior: `docs/architecture.md` Section 85. All values are uncalibrated startin
 | `CONSOLE_CLOSE_GRACE_S` | `4.0` | Grace for console close/logoff/system shutdown (Windows kills the process shortly after regardless). |
 | `RELAY_RANGE_VALIDATION_DWELL_S` | `2.0` | Per-relay closed-state dwell in Relay Range Validation (pre-existing). |
 
+### Hardware audit trail (raw hardware log)
+
+Fully additive and independent of `event_log`/`measurements`; see `docs/architecture.md` ("Hardware Audit Trail"). State-changing commands and every failure are always logged regardless of these flags.
+
+| Parameter | Default | Description |
+|-----------|---------|-------------|
+| `ENABLE_RAW_HARDWARE_LOGGING` | `True` | Master switch. `False` = `HardwareManager` returns every device unwrapped (zero overhead) |
+| `RAW_HW_LOG_MEASUREMENTS` | `True` | Whether successful routine measurement reads (`SMU.measure()`, `DMM.measure_dc_voltage()`, `DAQ.read_channel()`) are logged at all |
+| `RAW_HW_MEASUREMENT_SAMPLE_RATE` | `10` | Log 1 in every N successful measurement calls (first always included); `1` = log every call. Never applies to failures or state-changing commands |
+
 ### Stabilization and sampling
 
 | Parameter | Default | Type | Description |
 |-----------|---------|------|-------------|
-| `STABILIZATION_S` | `5.0` | float (s) | Wait time after relay switch before first sample |
-| `SAMPLE_RATE_HZ` | `1.0` | float (Hz) | DAQ acquisition rate during a cycle |
+| `STABILIZATION_S` | `5.0` | float (s) | Wait **after SMU output enable** before measuring (electrical/output stabilization only). Not relay-related -- relay settling is `RELAY_SETTLE_TIME_S` below |
+| `SAMPLE_RATE_HZ` | `1.0` | float (Hz) | DAQ acquisition rate during a cycle (one sampling-loop iteration per second) |
+| `RELAY_SETTLE_TIME_S` | `2.0` | float (s) | Single global mandatory dead-time after every relay `open()`/`close()`, enforced centrally in `RelayBase` (`hardware/relay.py`). Must never be 0; callers never add their own relay-settle sleep |
+| `CYCLE_REST_S` | `60.0` | float (s) | Rest between the charge and discharge phases of one Cycle Battery repetition (SMU already off, relay already open). Per-group override: `test_setpoints["cycle_rest_s"]` |
+| `MAX_TIMEOUT_OVERRIDE_S` | `86400` | int (s) | Hard ceiling (24 h) for a per-group `charge_timeout_s`/`discharge_timeout_s` validation override; rejected above this and rejected entirely in PRODUCTION mode |
+| `MONITOR_SCAN_SAMPLES` | `3` | int | DMM samples averaged per voltage reading |
+| `MONITOR_SCAN_DWELL_TIME_S` | `30` | int (s) | Total CLOSED-state monitoring dwell per position in Monitor Battery Scan |
+| `MONITOR_SCAN_DWELL_SAMPLE_INTERVAL_S` | `5` | int (s) | DMM/DAQ sample period during that dwell (interruptible, cancellation checked every interval) |
+| `RELAY_MATRIX_SCAN_DWELL_S` | `5.0` | float (s) | ON-state dwell per relay in `test.py` Relay Matrix Scan only; independent of `RELAY_SETTLE_TIME_S`, which still applies on top |
 
 ### Safety
 
 | Parameter | Default | Type | Description |
 |-----------|---------|------|-------------|
 | `ZERO_CURRENT_THRESHOLD_A` | `0.01` | float (A) | Current considered zero for relay-switch safety |
+| `EMERGENCY_OUTPUT_OFF_MAX_ATTEMPTS` | `3` | int | Attempts `hardware/smu.py::SMU.emergency_output_off()` makes before giving up (failure path only; a first-attempt success adds no latency). `docs/architecture.md` Section 60 |
+| `EMERGENCY_OUTPUT_OFF_RETRY_DELAY_S` | `0.3` | float (s) | Delay between those retry attempts |
+| `NTC_LOSS_POLICY` | `"warn"` | str | What a Charge/Discharge run does when the NTC is lost mid-run: `warn` (keep running), `stop_after_n`, `abort`. Per-group override: `test_setpoints["ntc_loss_policy"]`. See architecture.md Section 88.3 |
+| `NTC_LOSS_MAX_CONSECUTIVE` | `10` | int | Consecutive bad NTC samples before `stop_after_n` aborts. Per-group override: `test_setpoints["ntc_loss_max_consecutive"]` |
+| `DMM_MEASUREMENT_MAX_CONSECUTIVE_FAILURES` | `3` | int | Consecutive (not cumulative) DMM read failures tolerated in the Charge/Discharge sampling loop before the run aborts; any successful read resets the count |
+| `REVERSE_POLARITY_VOLTAGE_THRESHOLD_V` | `-0.5` | float (V) | Pre-output-enable check: a DMM reading at or below this raises `ReversePolarityError` (set below ADC/DMM offset noise on a near-zero cell, not at 0.0 V). `docs/architecture.md` Section 42 |
+| `SMU_SENSE_WIRING_TOLERANCE_V` | `0.05` | float (V) | `test.py` SMU "Remote Sense Validation" only (no-load check: remote vs. local reading must agree within this). Validation threshold, unused by any production workflow |
 | `SMU_VOLTAGE_READBACK_TOLERANCE_V` | `1e-4` | float (V) | Tolerance for `hardware/smu.py::SMU._verify_config_readback()` when comparing NI-DCPower's `voltage_level` attribute readback to the commanded value after `commit()`. This is an **attribute round-trip bound** (floating-point + instrument coercion to its nearest programmable step), NOT a measurement-accuracy figure -- `voltage_level` is a stored IVI setpoint the driver echoes back, not a new ADC measurement. See docs/architecture.md Section 12.6b. |
 | `SMU_CURRENT_READBACK_TOLERANCE_A` | `1e-4` | float (A) | Same as above, for the `current_limit` attribute. |
 
@@ -224,7 +263,8 @@ Behavior: `docs/architecture.md` Section 85. All values are uncalibrated startin
 
 | Parameter | Default | Type | Description |
 |-----------|---------|------|-------------|
-| `PROTO_TEST_DWELL_S` | `120.0` | float (s) | Per-relay dwell time (output stays enabled this long before disabling and advancing). Reuses `CHARGE_VOLTAGE_V`/`CHARGE_CURRENT_A`/`BAT_VOLTAGE_MAX` above as the bench source point/current-limit/voltage-range and `ACTIVE_CHANNELS` above as the relay sequence -- no new duplicate voltage/current/channel-list constants. See `docs/architecture.md` Section 18 and `test_control/proto_test_sequence.py`. |
+| `PROTO_TEST_SMU_NAME` | `"AUX_SMU_1"` | str | Which `SMU_ASSIGNMENTS` entry Proto Test Execution sources from (PXI-4130, Slot 7, channel `"1"`). Consulted only by `test.py::run_proto_test_execution()`; `HardwareManager`'s own default (first SMU listed) is unchanged |
+| `PROTO_TEST_DWELL_S` | `5` | float (s) | **TEMPORARY** value (shortened for the first physical rack validation run; the comment in `config/settings.py` says to restore `120.0`, ~2 min, once the quick end-to-end check passes). Per-relay dwell time (output stays enabled this long before disabling and advancing). Reuses `CHARGE_VOLTAGE_V`/`CHARGE_CURRENT_A`/`BAT_VOLTAGE_MAX` above as the bench source point/current-limit/voltage-range and `ACTIVE_CHANNELS` above as the relay sequence -- no new duplicate voltage/current/channel-list constants. See `docs/architecture.md` Section 18 and `test_control/proto_test_sequence.py`. |
 
 ### PXI hardware (simulation mode only)
 
@@ -281,7 +321,7 @@ The default assumes a single NI 6363 at `Dev1`. Update if your DAQ resource name
 | Parameter | Value (DEVELOPMENT, default) | Value (VALIDATION) | Value (PRODUCTION) | Type | Description |
 |-----------|-------------------------------|---------------------|----------------------|------|-------------|
 | `DATA_DIR` | `"data_output/development"` | `"data_output/validation"` | `"data_output/production"` | str | Root output directory for the active mode |
-| `DATABASE_FILE` | `"data_output/development/nipxi_dev.db"` | `".../nipxi_validation.db"` | `".../nipxi.db"` | str | SQLite database path |
+| *(no `DATABASE_FILE`)* | -- | -- | -- | -- | There is deliberately no single database constant anymore: a permanent index database (`run_summary`/`station_state`/`run_sequence`) and a monthly telemetry database `nipxi_<YYYY>_<MM>.db` (`measurements`/`event_log`/`raw_hardware_log`) live under `DATA_DIR`, resolved by `data/rotation.py` (`docs/architecture.md` Section 83). The `nipxi_dev.db`-style names in the examples below are the pre-split layout |
 | `CSV_DIR` | `"data_output/development/csv"` | `".../csv"` | `".../csv"` | str | Per-channel CSV output directory |
 | `REPORT_DIR` | `"data_output/development/reports"` | `".../reports"` | `".../reports"` | str | Generated reports directory |
 
@@ -327,78 +367,66 @@ Physical device mapping. Update to match your hardware wiring.
 
 ### BATTERY_CONFIGS
 
-Battery type/model catalog -- the real battery types (`HUB`, `SB`), physical specs (chemistry, capacity, voltage/current/temperature limits), independent of which position a battery currently occupies. Foundation for the future `data/battery_repository.py` (see `docs/DATABASE_ROADMAP.md` Section 2). **Not wired into `safety_monitor.py`/`charge_cycle.py`/`discharge_cycle.py` yet** -- those still read the single global `BAT_VOLTAGE_MAX`/`BAT_VOLTAGE_MIN`/`BAT_CURRENT_MAX`/`BAT_TEMP_MAX_C` from `config/settings.py` for every position regardless of what's actually installed there.
+Battery type/model catalog -- the real battery types (`HUB`, `SB`), physical specs (chemistry, capacity, voltage/current/temperature limits), independent of which position a battery currently occupies. It IS consumed by `SafetyMonitor` (via `set_battery_limits(battery_cfg)`), `ChargeSequence`/`DischargeSequence` and `utils/validators.py::validate_group_test_config()` (setpoint <= battery limit and <= SMU `max_current_a`); the global `BAT_*` settings are only the fallback when no `battery_cfg` is supplied (`docs/architecture.md` Sections 28, 30, 75).
 
-The previous placeholder entry, `GENERIC_LIION_18650`, was removed -- it is no longer the operator-facing option (see `docs/architecture.md` Section 19). Selection is explicit and operator-controlled via a menu prompt (`test.py::_select_battery_type()`), never inferred from `BATTERY_CHANNELS`.
+The battery type of a run comes from `BATTERY_GROUPS[group]["battery_type"]`, never from operator input or position wiring (Section 40).
 
-**Confirmed vs. assumed:** only `nominal_voltage_v` and `capacity_ah` come from the actual battery spec -- everything else is an assumption (standard Li-ion voltage window, 0.5C/1C charge/discharge ratios applied to capacity) and is marked `# unconfirmed placeholder`/`# unconfirmed` inline. Update these against the real datasheet before relying on them for safety enforcement -- do not treat an "unconfirmed" value as verified.
+**Confirmed vs. assumed:** `HUB` values are confirmed from a real cell datasheet (Section 75); `SB` values are still mostly assumed placeholders (only `nominal_voltage_v` and `capacity_ah` are confirmed). Do not treat an "unconfirmed" value as verified. Current values (read from `config/devices.py`; the file is authoritative):
+
+| Field | `HUB` | `SB` |
+|---|---|---|
+| `nominal_voltage_v` | `3.6` (confirmed) | `3.7` (confirmed) |
+| `voltage_max_v` | `4.2` (confirmed) | `4.2` (unconfirmed placeholder) |
+| `voltage_min_v` | `2.75` (confirmed) | `3.0` (unconfirmed placeholder) |
+| `capacity_ah` | `3.05` (confirmed, rated) | `0.16` (confirmed) |
+| `max_charge_current_a` | `2.0` (confirmed, typical) | `0.6` (TEMPORARY, orphaned -- no group uses SB today) |
+| `max_discharge_current_a` | `2.0` (confirmed, lower bound of range) | `0.16` (unconfirmed placeholder) |
+| `max_temp_c` | `45.0` (unconfirmed placeholder) | `45.0` (unconfirmed placeholder) |
+| `chemistry` / `form_factor` | `"Li-ion"` / `None` (unconfirmed) | `"Li-ion"` / `None` (unconfirmed) |
+
+### BATTERY_CHANNELS (removed -- positions now live inside each group)
+
+The former global `BATTERY_CHANNELS` dict (flat, global position numbering) no longer exists in `config/devices.py`. Each group in `BATTERY_GROUPS` owns its own `"positions"` dict, keyed by position-within-group (1-based, exactly what the operator selects as "Position N"):
 
 ```python
-BATTERY_CONFIGS = {
-    "HUB": {
-        "chemistry":               "Li-ion",   # unconfirmed -- inferred from nominal_voltage_v
-        "form_factor":             None,       # unconfirmed
-        "nominal_voltage_v":       3.7,        # confirmed
-        "voltage_max_v":           4.2,        # unconfirmed placeholder -- assumed standard Li-ion window
-        "voltage_min_v":           3.0,        # unconfirmed placeholder -- assumed standard Li-ion window
-        "capacity_ah":             1.05,       # confirmed -- 1050 mAh
-        "max_charge_current_a":    0.525,      # unconfirmed placeholder -- assumed 0.5C
-        "max_discharge_current_a": 1.05,       # unconfirmed placeholder -- assumed 1C
-        "max_temp_c":              45.0,       # unconfirmed placeholder -- assumed standard Li-ion ceiling
-    },
-    "SB": {
-        "chemistry":               "Li-ion",   # unconfirmed -- inferred from nominal_voltage_v
-        "form_factor":             None,       # unconfirmed
-        "nominal_voltage_v":       3.7,        # confirmed
-        "voltage_max_v":           4.2,        # unconfirmed placeholder -- assumed standard Li-ion window
-        "voltage_min_v":           3.0,        # unconfirmed placeholder -- assumed standard Li-ion window
-        "capacity_ah":             0.16,       # confirmed -- 160 mAh
-        "max_charge_current_a":    0.08,       # unconfirmed placeholder -- assumed 0.5C
-        "max_discharge_current_a": 0.16,       # unconfirmed placeholder -- assumed 1C
-        "max_temp_c":              45.0,       # unconfirmed placeholder -- assumed standard Li-ion ceiling
-    },
+"positions": {
+    i: {
+        "relay_address":  i,               # unique only WITHIN this group's relay matrix
+        "daq_voltage_ch": f"Dev1/ai{i-1}", # INACTIVE placeholder (voltage comes from the DMM)
+        "daq_current_ch": f"Dev1/ai{i+7}", # INACTIVE placeholder (current comes from the SMU)
+        "daq_ntc_ch":     f"Dev1/ai{i-1}", # NTC thermistor input, B1: Dev1/ai0-ai7 (bench-confirmed)
+        "fuse_rating_a":  2.0,
+        "enabled":        True,
+    } for i in range(1, 9)
 }
 ```
 
-### BATTERY_CHANNELS
+`utils/device_validator.py` validates position ownership per group/matrix (Sections 48, 49, 53). **Important:** verify that `relay_address` matches the physical relay wiring on the BLOSS Hub PCB -- a mismatch connects the wrong battery to the SMU/DMM.
 
-Maps global battery position (1-8, Group A today) to physical wiring **only** -- no battery-type field. Which battery type is being tested is always an explicit operator choice (`test.py::_select_battery_type()`), never derived from this dict:
-
-```python
-BATTERY_CHANNELS = {
-    1: {
-        "id":              "BAT_1",
-        "relay_address":   1,           # relay matrix channel number (1-based)
-        "daq_voltage_ch":  "Dev1/ai0",  # NI 6363 analog input for battery voltage
-        "daq_current_ch":  "Dev1/ai8",  # analog input for current (via shunt resistor)
-        "daq_ntc_ch":      "Dev1/ai16", # analog input for NTC thermistor divider output
-        "fuse_rating_a":   2.0,         # polyfuse rating (for documentation)
-        "enabled":         True,
-    },
-    # ... positions 2-8
-}
-```
-
-`utils/device_validator.py::_check_battery_groups()` validates at startup that every `BATTERY_CHANNELS` key is covered by exactly one `BATTERY_GROUPS` range (replaces the removed `_check_battery_types()`, which validated the now-deleted `battery_type` field).
-
-**Important:** Verify that `relay_address` matches the physical relay wiring on the BLOSS Hub PCB. Mismatch will connect the wrong battery to the SMU/DAQ.
-
-**`enabled` is reused, not duplicated, for NTC scanning:** `test.py::test_sensors()`'s DAQ-based NTC channel scan (MENU item 10, Test 6) iterates exactly the positions where `enabled: True` here and reads each one's `daq_ntc_ch` -- disabling a position (e.g. while its wiring is unconfirmed) automatically removes it from that scan with no separate configuration variable to keep in sync. See `docs/architecture.md` Section 23a.
+**`enabled` is reused, not duplicated, for NTC scanning:** the DAQ-based NTC channel scan in `test.py::test_sensors()` iterates exactly the positions where `enabled: True` and reads each one's `daq_ntc_ch` -- disabling a position automatically removes it from that scan. See `docs/architecture.md` Section 23a.
 
 ### BATTERY_GROUPS
 
-Battery Groups are a relay routing architecture, **not** a purely logical grouping -- each group of `Settings.GROUP_SIZE` (8) battery positions corresponds to one physical relay matrix. See `docs/architecture.md` Section 19 for the full table and rationale.
+Battery Groups are a relay routing architecture, **not** a purely logical grouping -- each group corresponds to one physical relay matrix (`docs/architecture.md` Sections 19, 49). Locked naming: `A1-A4` (`MATRIX_NUMATO_201`), `B1-B4` (`MATRIX_NUMATO_202`), `C1-C4` (`MATRIX_NUMATO_203`). Only **B1** has real hardware and positions today; every other group is a disabled placeholder (`_placeholder_group()`: all roles `None`, `enabled: False`, empty `positions`).
 
 ```python
 BATTERY_GROUPS = {
-    "A": {"relay_matrix": "MATRIX_NUMATO_201", "position_start": 1,  "position_end": 8,  "enabled": True},
-    "B": {"relay_matrix": "MATRIX_NUMATO_202", "position_start": 9,  "position_end": 16, "enabled": False},
-    "C": {"relay_matrix": None,                 "position_start": 17, "position_end": 24, "enabled": False},
-    "D": {"relay_matrix": None,                 "position_start": 25, "position_end": 32, "enabled": False},
+    "A1": {**_placeholder_group(), "relay_matrix": "MATRIX_NUMATO_201"},   # A2-A4 likewise
+    "B1": {
+        "relay_matrix": "MATRIX_NUMATO_202", "enabled": True,
+        "smu": "AUX_SMU_1",        # TEMPORARY (was PRIMARY_SMU) -- see devices.py comment
+        "dmm": "MAIN_DMM", "daq": "MAIN_DAQ",
+        "battery_type": "HUB",
+        "sense_channel": 1,        # logical channel -> SENSE_ROUTING
+        "test_setpoints": {...},   # VALIDATION ONLY / TEMPORARY values -- see devices.py
+        "positions": {...},        # 8 positions, see above
+    },
+    "B2": {...placeholder, relay_matrix MATRIX_NUMATO_202...},             # B3-B4 likewise
+    "C1": {**_placeholder_group(), "relay_matrix": "MATRIX_NUMATO_203"},   # C2-C4 likewise
 }
 ```
 
-Helper functions: `resolve_group_position(group, position_in_group) -> global_position` and `group_for_position(global_position) -> group_name`. Only `enabled=True` groups can be selected in the Monitor Battery workflow.
+Helpers: `group_size(group)` (= `len(positions)`), `hardware_for_group(group)` (Group -> relay matrix -> SMU -> DMM -> DAQ, plus `ntc_daq`/`sense_channel`), `group_test_config(group)`. Only `enabled=True` groups can be selected in the operator workflows. The current B1 `test_setpoints` are marked `VALIDATION ONLY`/`TEMPORARY` in `config/devices.py` and must be reviewed before any production use.
 
 ### PXI_SLOTS -- single source of truth for the PXI chassis
 
@@ -418,8 +446,7 @@ PXI_SLOTS = {
     },
     # ... one entry per real slot -- see config/devices.py for the full,
     # current inventory (SMUs, DAQs, DMM, plus the PXI-resident relay/switch
-    # card and temperature module that are present but not yet wired into a
-    # driver class)
+    # card; the temperature module entry (slot 15) is commented out)
 }
 ```
 
@@ -427,13 +454,14 @@ Every entry has: `slot`, `resource`, `model`, `nickname` (role-based, not just
 the model number), `driver_family`, `category` (`smu`/`daq`/`dmm`/`switch`/
 `temperature` -- used to derive the per-type dicts below), `role`, `enabled`,
 and `validation_notes` where the real rack differs from what was originally
-planned (see `flowcharts/vi plan.md`). **Note:** `enabled` is documentation
-only today -- no code path reads it (confirmed by inspection: Hardware
-Discovery, `test_daq()`/`test_temperature_module()`, and
-`utils/device_validator.py` all filter purely by `category`, never by
-`enabled`). An entry actually stops being probed/tested only when it is
-removed or commented out of `PXI_SLOTS` entirely -- see "Installed vs.
-Disabled Hardware" below.
+planned (see `flowcharts/vi plan.md`). **Note:** `enabled` is essentially documentation
+today -- Hardware Discovery, `test_daq()`/`test_temperature_module()`, and
+`utils/device_validator.py` filter by `category`, not by `enabled`. The one
+exception is `config/devices.py::_niswitch_relay_matrix_configs()`, which
+only exposes `category="switch"` entries that have `enabled=True`. An entry
+actually stops being probed/tested only when it is removed or commented out
+of `PXI_SLOTS` entirely (this is how slots 15/17/18 are disabled) -- see
+"Installed vs. Disabled Hardware" below.
 
 Not a PXI slot: `GPIB_INSTRUMENTS` documents the separate NI-488.2/GPIB0
 interface detected in the rack -- no instrument model confirmed at that
@@ -475,9 +503,10 @@ and individually test each physical SMU); `HardwareManager` still only ever
 connects the FIRST entry (`next(iter(SMU_ASSIGNMENTS.values()))`) as the one
 SMU actively driving the battery test sequence -- today that resolves to
 `PRIMARY_SMU` (`PXI1Slot5`, `PXIe-4141`), since `PXI_SLOTS` lists it before
-the other three. Multi-SMU channel assignment (actually using
-`HIGH_POWER_SMU`/`AUX_SMU_1`/`AUX_SMU_2` for real charge/discharge) is a
-future scaling task, not implemented.
+the other three. The `test.py` Sequence workflows instead resolve the SMU
+per group via `hardware_for_group()` (B1 currently -> `AUX_SMU_1`, a
+TEMPORARY assignment). Concurrent multi-SMU/multi-group execution is not
+wired into the operator entry points.
 
 **`smu_channel` / `channels_per_card`:** every SMU entry also carries the
 NI-DCPower channel this instance opens (`smu_channel`, a channel name string
@@ -500,12 +529,17 @@ what a real rack bring-up found and this field fixes (see
 | `AUX_SMU_1` | 7 | PXI-4130 | `"1"` (confirmed) | 2 |
 | `AUX_SMU_2` | 8 | PXI-4130 | `"1"` (confirmed) | 2 |
 
+**`sense_mode` (optional SMU config key):** `SMU_ASSIGNMENTS` entries carry `"sense_mode": cfg.get("sense_mode")`, read from the `PXI_SLOTS` entry. `None` (the default) means the session's sense property is never touched, so NI-DCPower's default -- LOCAL -- applies. `"local"` / `"remote"` makes `hardware/smu.py::SMU._configure_current_source()` apply and verify it; any other value raises `SMUError` at construction. **No production config sets it** (remote sense is not used in production -- `docs/architecture.md` Sections 86-87).
+
+**`max_current_a`:** every SMU entry also carries the card's rated current ceiling (`PRIMARY_SMU` = `0.1` A, `HIGH_POWER_SMU` = `3.0` A, `AUX_SMU_1`/`AUX_SMU_2` = `1.0` A), used by `validate_group_test_config()` to reject setpoints above it. Group B1 is currently assigned `AUX_SMU_1` (a TEMPORARY reassignment in `BATTERY_GROUPS["B1"]["smu"]`).
+
 ### DAQ_CONFIG / DAQ_CONFIGS (derived from PXI_SLOTS, category="daq")
 
 `DAQ_CONFIG` (singular) is `DAQ_CONFIGS["MAIN_DAQ"]` -- the one DAQ
-`HardwareManager` actually connects. `EXPANSION_DAQ`/`PRECISION_DAQ` (the
-other two real DAQ cards in the rack) are present and individually testable
-but not wired into the active pipeline.
+`HardwareManager` actually connects. `EXPANSION_DAQ`/`PRECISION_DAQ` (slots
+17/18) are not installed and their `PXI_SLOTS` entries are commented out, so
+`DAQ_CONFIGS` contains only `MAIN_DAQ` today (see "Installed vs. Disabled
+Hardware" above).
 
 **Known limitation:** unlike `SMU_ASSIGNMENTS` (which `HardwareManager`
 resolves by slot order, `next(iter(SMU_ASSIGNMENTS.values()))` -- nickname-
@@ -544,7 +578,7 @@ nickname, role, etc.), with no other code or config change required.
   Forgetting this raises `KeyError` at `import config.devices` time (i.e.
   the whole application fails to start, not just one test).
 - Replacing the DAQ card (or moving it to a different chassis slot) may
-  change the NI-MAX device alias NI-MAX assigns it. `BATTERY_CHANNELS`'s
+  change the NI-MAX device alias NI-MAX assigns it. each `BATTERY_GROUPS[...]["positions"]` entry's
   `daq_voltage_ch`/`daq_current_ch`/`daq_ntc_ch` hardcode this alias as the
   literal `"Dev1"`, independent of `PXI_SLOTS[2]["resource"]` -- this is a
   hardware/software boundary limit (NI-MAX assigns the alias; it cannot be
@@ -557,32 +591,15 @@ nickname, role, etc.), with no other code or config change required.
   so it cannot break anything, but it will silently go stale after a
   hardware swap unless updated by hand alongside `PXI_SLOTS`.
 
-### RELAY_CONFIG (serial -- diagnostic only, NOT production)
+### RELAY_CONFIG (serial -- diagnostic only, NOT production; currently commented out)
 
-`RELAY_CONFIG` / `SerialRelay` (COM13) is used only for bench diagnostics via `test.py`. It is never selected by `main.py` or by `test.py`'s "Run Main Test" -- production relay control always goes through `NUMATO_RELAY_MATRIX_CONFIG` / `NumatoRelayMatrix` below.
-
-```python
-RELAY_CONFIG = {
-    "type":         "serial",
-    "name":         "MAIN_MATRIX",
-    "port":         "COM3",         # Windows COM port -- check Device Manager
-    "baud_rate":    9600,
-    "timeout":      2.0,
-    "num_channels": 8,
-    # Command protocol -- replace these placeholders with real commands:
-    "command_open":  "OPEN {ch}\r\n",    # {ch} is replaced with channel number 1-8
-    "command_close": "CLOSE {ch}\r\n",
-    "command_query": "QUERY {ch}\r\n",
-}
-```
-
-The query response is checked for `"ON"`, `"CLOSED"`, or `"1"` to determine closed state. Adjust `SerialRelay.query()` in `hardware/relay_serial.py` if your controller uses a different response format.
+`RELAY_CONFIG` / `SerialRelay` (COM13) is **commented out** in `config/devices.py` (the serial relay is not installed; `RELAY_SERIAL_CONFIGS = {}`). When it was present it was used only for bench diagnostics via `test.py` and never selected by `main.py` or any operator workflow -- production relay control always goes through `ETHERNET_DEVICES` / `NumatoRelayMatrix` below. To re-enable, restore `RELAY_CONFIG` and `RELAY_SERIAL_CONFIGS = {RELAY_CONFIG["name"]: RELAY_CONFIG}` together (see "Installed vs. Disabled Hardware"). The commented-out entry is `type="serial"`, `name="MAIN_MATRIX"`, `port="COM13"`, `baud_rate=9600`, `timeout=2.0`, `num_channels=8`, with placeholder `command_open/close/query` strings still marked `TODO` in the file. `Settings.RELAY_COM_PORT` (`"COM3"`) and the other `RELAY_*` serial settings are separate legacy defaults.
 
 ### ETHERNET_DEVICES / NUMATO_RELAY_MATRIX_CONFIG (Ethernet -- PRODUCTION)
 
-`ETHERNET_DEVICES` holds every Numato Lab 32-Channel Ethernet Relay Module in the finalized NIPXI network plan -- currently `MATRIX_NUMATO_201` and `MATRIX_NUMATO_202`, the only two Ethernet relay devices defined, named after their static IP's last octet for easier hardware ID/troubleshooting/rack labeling. `NUMATO_RELAY_MATRIX_CONFIG` is a backward-compat alias for `ETHERNET_DEVICES["MATRIX_NUMATO_201"]`; `NUMATO_RELAY_MATRIX_CONFIGS` aliases the whole `ETHERNET_DEVICES` dict. The old role-based names `MAIN_MATRIX_ETH`/`AUX_MATRIX_ETH_1` are kept as legacy compat aliases pointing at `MATRIX_NUMATO_201`/`MATRIX_NUMATO_202` respectively, for any code that still imports them directly. `NumatoRelayMatrix` is the production relay control path: `main.py -> HardwareManager -> RelayFactory -> NumatoRelayMatrix -> Numato Relay`. `NumatoRelayMatrix.close(ch)`/`open(ch)` enforce a mandatory all-off -> verify -> activate -> verify safety sequence -- see [architecture.md section 6a](architecture.md#6a-mandatory-relay-safety-sequence).
+`ETHERNET_DEVICES` holds every Numato Lab 32-Channel Ethernet Relay Module in the finalized NIPXI network plan -- currently `MATRIX_NUMATO_201`, `MATRIX_NUMATO_202` and `MATRIX_NUMATO_203` (the `C` family's matrix; no enabled group uses it today), named after their static IP's last octet for easier hardware ID/troubleshooting/rack labeling. `NUMATO_RELAY_MATRIX_CONFIG` is a backward-compat alias for `ETHERNET_DEVICES["MATRIX_NUMATO_201"]`; `NUMATO_RELAY_MATRIX_CONFIGS` aliases the whole `ETHERNET_DEVICES` dict. The old role-based names `MAIN_MATRIX_ETH`/`AUX_MATRIX_ETH_1` are kept as legacy compat aliases pointing at `MATRIX_NUMATO_201`/`MATRIX_NUMATO_202` respectively, for any code that still imports them directly. `NumatoRelayMatrix` is the production relay control path: `main.py -> HardwareManager -> RelayFactory -> NumatoRelayMatrix -> Numato Relay`. `NumatoRelayMatrix.close(ch)`/`open(ch)` enforce a mandatory all-off -> verify -> activate -> verify safety sequence -- see [architecture.md section 6a](architecture.md#6a-mandatory-relay-safety-sequence).
 
-Validated settings -- static IPs, DHCP disabled on both devices (confirmed reachable -- ping, web interface, Telnet login, and relay command/readback all work):
+Validated settings -- static IPs, DHCP disabled (`.201`/`.202` confirmed reachable -- ping, web interface, Telnet login, and relay command/readback all work; `.203` is defined in config with the same shape, its physical presence is not recorded in this document):
 
 ```python
 ETHERNET_DEVICES = {
@@ -612,6 +629,7 @@ ETHERNET_DEVICES = {
         "num_channels":  32,
         "channel_count": 32,
     },
+    # "MATRIX_NUMATO_203": same shape, ip 169.254.1.203 (see config/devices.py)
 }
 ```
 
@@ -639,9 +657,9 @@ of truth):
 | 7 | PXI-4130 | `PXI1Slot7` | `AUX_SMU_1` |
 | 8 | PXI-4130 | `PXI1Slot8` | `AUX_SMU_2` |
 | 11 | PXIe-2569 | `PXI1Slot11` | `CHASSIS_RELAY_MATRIX` (driver `hardware/relay_niswitch.py`, relay type `niswitch`; Numato remains the production relay) |
-| 15 | PXIe-4353 + TB-4353/0 | `PXI1Slot15` | `TEMP_MODULE` (not yet wired into any driver) |
-| 17 | PXIe-6368 | `PXI1Slot17` | `EXPANSION_DAQ` |
-| 18 | PXIe-6365 | `PXI1Slot18` | `PRECISION_DAQ` |
+| 15 | PXIe-4353 + TB-4353/0 | `PXI1Slot15` | `TEMP_MODULE` (NOT INSTALLED -- entry commented out in `config/devices.py`) |
+| 17 | PXIe-6368 | `PXI1Slot17` | `EXPANSION_DAQ` (NOT INSTALLED -- commented out) |
+| 18 | PXIe-6365 | `PXI1Slot18` | `PRECISION_DAQ` (NOT INSTALLED -- commented out) |
 | -- | NI-488.2 | `GPIB0` | unconfirmed instrument -- see `GPIB_INSTRUMENTS` |
 
 Update `config/devices.py::PXI_SLOTS` accordingly -- not `config/settings.py`,

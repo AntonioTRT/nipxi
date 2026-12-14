@@ -5,14 +5,11 @@ CANCELLED after 2 of 8 channels passed; "stop reason" and "how much
 completed" are two different facts, not one enum (see docs/architecture.md
 "Result State Model").
 
-TIMEOUT is defined for future use (a charge/discharge cycle hitting its
-configured deadline -- see config/settings.py CHARGE_TIMEOUT_S/
-DISCHARGE_TIMEOUT_S) but is not yet wired end-to-end: charge_cycle.py/
-discharge_cycle.py already return False on timeout, but
-BatteryTestSequence.run() does not currently propagate that per-channel
-outcome to TestExecutor (see test_executor.py's TODO on per-channel
-results) -- that is a separate, pre-existing gap, not introduced or fixed
-by the cancellation work this constant set was added for.
+TIMEOUT is wired in the Sequence stack: battery_operation_sequence.py catches
+NIPXITimeoutError (charge/discharge deadline) and records it. It is still NOT
+propagated by the legacy main.py path (charge_cycle.py/discharge_cycle.py return
+False on timeout and BatteryTestSequence.run() does not forward that outcome to
+TestExecutor -- see test_executor.py's TODO on per-channel results).
 """
 
 

@@ -9,10 +9,10 @@ scope:
     configuration validation side effects, no test execution)
   - it prints the orchestration/reporting.py report and returns cleanly
 
-Patches main.py's own imported names directly (main_module.HardwareManager,
-main_module.validate_settings, main_module.validate_devices_or_raise) so
-this test fails loudly if a future change moves the --show-topology
-branch below any of these calls.
+Patches the names the guided workflow would use (guided_session.run_startup,
+collect_preflight, run_presence_check, run_ntc_check) so this test fails
+loudly if a future change moves the --show-topology branch below any of them.
+main.py itself only parses arguments and calls run_guided_session().
 """
 
 import io
@@ -22,17 +22,13 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import main as main_module
+from test_control import guided_session
 import test as test_module  # noqa: F401 -- importing this calls logging.disable(logging.CRITICAL)
 from tests._logging_helpers import reenable_logging_for_this_test
 
 
-class _MustNotBeCalledHardwareManager:
-    def __init__(self, *args, **kwargs):
-        raise AssertionError("HardwareManager must not be constructed for --show-topology")
-
-
 def _must_not_be_called(*args, **kwargs):
-    raise AssertionError("configuration validation must not run for --show-topology")
+    raise AssertionError("must not run for --show-topology")
 
 
 class ShowTopologyFlagTests(unittest.TestCase):
@@ -44,11 +40,13 @@ class ShowTopologyFlagTests(unittest.TestCase):
 
     def test_does_not_touch_hardware_or_validation_and_prints_report(self):
         buf = io.StringIO()
-        with patch.object(main_module, "HardwareManager", _MustNotBeCalledHardwareManager), \
-             patch.object(main_module, "validate_settings", _must_not_be_called), \
-             patch.object(main_module, "validate_devices_or_raise", _must_not_be_called), \
-             redirect_stdout(buf):
-            main_module.main()  # must not raise
+        with patch.object(guided_session, "run_startup", _must_not_be_called), \
+             patch.object(guided_session, "collect_preflight", _must_not_be_called), \
+             patch.object(guided_session, "run_presence_check", _must_not_be_called), \
+             patch.object(guided_session, "run_ntc_check", _must_not_be_called), \
+             redirect_stdout(buf), self.assertRaises(SystemExit) as cm:
+            main_module.main()
+        self.assertEqual(cm.exception.code, 0)
 
         output = buf.getvalue()
         for header in ("Topology Summary", "Worker Summary", "Dependency Summary",
@@ -57,16 +55,17 @@ class ShowTopologyFlagTests(unittest.TestCase):
 
     def test_only_consumes_orchestration_reporting(self):
         import inspect
-        src = inspect.getsource(main_module.main)
+        src = inspect.getsource(guided_session.run_guided_session)
         lines = src.splitlines()
-        show_topology_idx = next(i for i, l in enumerate(lines) if "args.show_topology" in l)
+        show_topology_idx = next(i for i, l in enumerate(lines) if "if show_topology" in l)
         return_idx = next(
-            i for i in range(show_topology_idx, len(lines)) if lines[i].strip() == "return"
+            i for i in range(show_topology_idx, len(lines)) if lines[i].strip().startswith("return")
         )
         block = "\n".join(lines[show_topology_idx:return_idx + 1])
         self.assertIn("orchestration.reporting", block)
         self.assertNotIn("connect_all", block)
         self.assertNotIn("HardwareManager(", block)
+        self.assertNotIn("run_startup", block)
 
 
 if __name__ == "__main__":

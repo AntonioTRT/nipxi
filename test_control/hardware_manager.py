@@ -489,6 +489,11 @@ class HardwareManager:
         #    for the full rationale and the operational tradeoff this
         #    implies (the SMU resource may stay unavailable to a later
         #    connect_all() call until this process exits).
+        # Safety-fault screens block on operator input, so they are DEFERRED until every
+        # hardware safing step (SMU off, relay open_all, setpoint zeroing, disconnects) has
+        # been attempted -- an operator waiting at a prompt must never delay opening the
+        # relay. The fault itself is still persisted immediately (see _persist_fault()).
+        pending_faults = []
         smu_output_verified_safe = True
         if self._smu.connected:
             smu_output_verified_safe = self._smu.emergency_output_off("normal shutdown")
@@ -521,13 +526,11 @@ class HardwareManager:
                     "SMU output could not be verified OFF during post-workflow "
                     "shutdown after retries."
                 )
-                fault_id = report_safety_fault(
+                pending_faults.append(self._persist_fault(
                     reason=fault_reason, source_method="emergency_output_off",
-                    context="post_workflow_sweep", device_name=self._smu.name,
-                    device_type="SMU", run_id=self._run_id_provider(), settings=self.s,
-                )
-                display_safety_fault_screen(smu_state="UNKNOWN", relay_state="UNKNOWN", reason=fault_reason)
-                acknowledge_safety_fault(fault_id=fault_id, run_id=self._run_id_provider(), settings=self.s)
+                    device_name=self._smu.name, device_type="SMU",
+                    smu_state="UNKNOWN", relay_state="UNKNOWN",
+                ))
 
         # 2. Open all relays -- physically disconnect all batteries. By the
         #    time this raises, the driver has already made its own internal
@@ -550,13 +553,11 @@ class HardwareManager:
                 # Post-Workflow Safety Sweep escalation -- see the identical
                 # SMU branch above for the full rationale.
                 fault_reason = f"Relay {self._relay.name}: open_all() failed during post-workflow shutdown -- {e}"
-                fault_id = report_safety_fault(
+                pending_faults.append(self._persist_fault(
                     reason=fault_reason, source_method="open_all",
-                    context="post_workflow_sweep", device_name=self._relay.name,
-                    device_type="RELAY", run_id=self._run_id_provider(), settings=self.s,
-                )
-                display_safety_fault_screen(smu_state="UNKNOWN", relay_state="UNVERIFIED", reason=fault_reason)
-                acknowledge_safety_fault(fault_id=fault_id, run_id=self._run_id_provider(), settings=self.s)
+                    device_name=self._relay.name, device_type="RELAY",
+                    smu_state="UNKNOWN", relay_state="UNVERIFIED",
+                ))
 
         # 2b. Post-isolation defense-in-depth, not safety-critical --
         #     attempted unconditionally (regardless of the SMU/relay
@@ -591,6 +592,38 @@ class HardwareManager:
 
         self.log.info("All hardware disconnected.")
         self.log.warning("[SHUTDOWN-TRACE] disconnect_all() completed")
+
+        # Deferred operator-facing escalation -- see the comment at pending_faults above.
+        for fault in pending_faults:
+            self._escalate_fault(fault)
+
+    def _persist_fault(self, *, reason, source_method, device_name, device_type, smu_state, relay_state) -> dict:
+        """Persist a safety fault immediately (never raises) and return what the deferred
+        operator screen needs. fault_id is None if persistence itself failed."""
+        fault_id = None
+        try:
+            fault_id = report_safety_fault(
+                reason=reason, source_method=source_method, context="post_workflow_sweep",
+                device_name=device_name, device_type=device_type,
+                run_id=self._run_id_provider(), settings=self.s,
+            )
+        except Exception as e:
+            self.log.critical("Could not persist safety fault (%s): %s", reason, e)
+        return {"fault_id": fault_id, "reason": reason, "smu_state": smu_state, "relay_state": relay_state}
+
+    def _escalate_fault(self, fault: dict) -> None:
+        """Show the SAFETY FAULT screen and record the acknowledgement. Never raises: a dead
+        console or a failing log writer must not abort the rest of shutdown."""
+        try:
+            display_safety_fault_screen(
+                smu_state=fault["smu_state"], relay_state=fault["relay_state"], reason=fault["reason"],
+            )
+            if fault["fault_id"] is not None:
+                acknowledge_safety_fault(
+                    fault_id=fault["fault_id"], run_id=self._run_id_provider(), settings=self.s,
+                )
+        except Exception as e:
+            self.log.critical("Safety fault screen/acknowledgement failed (%s): %s", fault["reason"], e)
 
     def is_safe(self) -> bool:
         """True once neither the relay nor the SMU is still connected -- i.e.

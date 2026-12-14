@@ -61,7 +61,7 @@ is out of scope except where explicitly noted.
 
 **Status:** Implemented (by construction, not by explicit cross-group interlock)
 
-**Answer:** Groups A/B correspond to physically distinct Numato relay matrices (`MATRIX_NUMATO_201`/`202`), each a separate `NumatoRelayMatrix` instance with its own single-relay-at-a-time interlock. There is no code-level cross-group interlock, but each `HardwareManager`/`ChargeSequence`/`DischargeSequence` invocation from `test.py` connects and drives only ONE relay matrix for ONE operator session at a time — the CLI is single-threaded/single-session, so two groups cannot be driven concurrently within one process invocation today.
+**Answer:** Groups A/B correspond to physically distinct Numato relay matrices (`MATRIX_NUMATO_201`/`202`), each a separate `NumatoRelayMatrix` instance with its own single-relay-at-a-time interlock. There is no code-level cross-group interlock, but each `HardwareManager`/`ChargeSequence`/`DischargeSequence` invocation from `test.py` connects and drives only ONE relay matrix for ONE operator session at a time (Group -> ALL runs its groups' positions sequentially). A concurrent multi-group runner exists in the tree (`orchestration/concurrent_supervisor.py` and its group workers) but it is NOT invoked from `main.py` or `test.py` and has not been validated on hardware, so no operator entry point drives two groups concurrently today.
 
 **Evidence:**
 - config/devices.py:559-596 — `BATTERY_GROUPS["A"]["relay_matrix"]="MATRIX_NUMATO_201"`, `["B"]["relay_matrix"]="MATRIX_NUMATO_202"`
@@ -1594,9 +1594,9 @@ Once running, if the DMM is disconnected mid-loop, the same `DMMError` path appl
 
 **Status:** Not yet -- a real gap
 
-**Answer:** No. `main.py` (the actual `python main.py` entry point) builds and runs a separate, live implementation: `TestExecutor` -> `BatteryTestSequence` -> `ChargeCycle`/`DischargeCycle`. It shares `SafetyMonitor` but not `BatteryOperationSequence`, has no reverse-polarity check, and writes through the legacy `DataStorage.record()` path -- no `event_log`/`run_summary`/hardware-identity traceability for any run it drives.
+**Answer:** No. A separate, live legacy implementation still exists in the tree: `TestExecutor` -> `BatteryTestSequence` -> `ChargeCycle`/`DischargeCycle`. It shares `SafetyMonitor` but not `BatteryOperationSequence`, has no reverse-polarity check, and writes through the legacy `DataStorage.record()` path -- no `event_log`/`run_summary`/hardware-identity traceability for any run it drives. `main.py` no longer invokes it (it is now the guided operator workflow, `docs/architecture.md` Section 89, which does not execute a test yet); the legacy code is kept as a fallback until rack validation of `main.py` is complete (retirement = P4, on hold).
 
-**Evidence:** `main.py:40,113`; `test_control/test_executor.py:37-40,136-137`; `test_control/battery_test.py`; `test_control/charge_cycle.py` (no polarity/`ReversePolarityError` reference anywhere in the file).
+**Evidence:** `test_control/test_executor.py:37-40,136-137` (no longer called from `main.py`); `test_control/battery_test.py`; `test_control/charge_cycle.py` (no polarity/`ReversePolarityError` reference anywhere in the file).
 
 **Risks:** A production Runtime built on `ChargeSequence`/`DischargeSequence` becomes a *third* implementation unless `main.py`'s path is explicitly retired or rewritten onto the same architecture as part of this effort.
 

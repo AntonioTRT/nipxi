@@ -98,6 +98,8 @@ import time
 import config.devices as dev_cfg
 from config.settings import Settings
 from hardware.temperature import NTCPresence, classify_ntc_presence, ntc_voltage_to_celsius
+from utils.errors import NTCLossError
+from utils.test_options import NTCLossTracker, resolve_ntc_loss_policy
 from test_control.battery_operation_sequence import BatteryOperationSequence, _ChargeDischargeStats
 from test_control.safety_monitor import SafetyMonitor
 from utils.cancellation import check_cancellation, interruptible_sleep
@@ -154,6 +156,9 @@ class DischargeSequence(BatteryOperationSequence):
         run_number = self._run_number()
 
         current_a = test_setpoints["discharge_current_a"]
+        # Optional NTC loss policy (utils/test_options.py); default "warn" = unchanged behavior.
+        ntc_policy, ntc_max_consecutive = resolve_ntc_loss_policy(test_setpoints, self.s)
+        ntc_loss = NTCLossTracker(ntc_policy, ntc_max_consecutive)
         floor_v = battery_cfg["voltage_min_v"]
         target_v = test_setpoints["discharge_cutoff_v"]  # cycle objective, set by the group's
                                                           # test recipe -- see module docstring's
@@ -340,10 +345,12 @@ class DischargeSequence(BatteryOperationSequence):
                         t_c = None
                         presence = None
                         ntc_v = None
+                        ntc_ok = None   # None = NTC not monitored this sample (see NTCLossTracker)
                         if self.daq is not None and ntc_channel is not None:
                             try:
                                 ntc_v = self.daq.read_channel(ntc_channel)
                                 presence = classify_ntc_presence(ntc_v)
+                                ntc_ok = presence == NTCPresence.PRESENT
                                 if presence == NTCPresence.PRESENT:
                                     t_c = ntc_voltage_to_celsius(ntc_v)
                                 elif presence != last_ntc_state:
@@ -354,6 +361,7 @@ class DischargeSequence(BatteryOperationSequence):
                                     )
                                 last_ntc_state = presence
                             except DAQError as e:
+                                ntc_ok = False
                                 if last_ntc_state != "fault":
                                     self.storage.log_event(
                                         level="WARNING", source="discharge_battery",
@@ -361,6 +369,13 @@ class DischargeSequence(BatteryOperationSequence):
                                         message=f"NTC read failed -- {e}",
                                     )
                                 last_ntc_state = "fault"
+
+                        # NTC loss policy -- never aborts with the default "warn" policy.
+                        if ntc_loss.update(ntc_ok):
+                            raise NTCLossError(
+                                f"Channel {channel}: NTC lost for {ntc_loss.consecutive_bad} consecutive "
+                                f"samples (ntc_loss_policy={ntc_loss.policy!r})"
+                            )
 
                         self._frozen_check_samples(
                             v=v, i=i, ntc_v=ntc_v, channel=channel, relay_address=relay_address,

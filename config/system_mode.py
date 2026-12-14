@@ -78,6 +78,22 @@ class ModePolicy:
     # module docstring for how this is expected to be consumed once it is.
     allow_simulated_devices: bool
 
+    # Startup Safety Sweep (test_control/safety_sweep.py): whether a device
+    # that CONNECTED but could not be verified safe stops the application
+    # (True, PRODUCTION: a failed sweep must never be continued past) or is
+    # recorded in utils/startup_faults.py, shown to the operator with an
+    # acknowledgement prompt, and the application continues with that
+    # hardware/group refused (False, DEVELOPMENT/VALIDATION: rigs with
+    # incomplete or faulty hardware must stay usable). A device that is
+    # merely missing is tolerated in every mode, independent of this flag.
+    block_startup_on_sweep_fault: bool = False
+
+    # Guided main.py workflow (test_control/guided_session.py): with ZERO ready groups, True
+    # (DEVELOPMENT/VALIDATION) continues into a limited workflow -- hardware steps SKIPPED,
+    # session exit code 2 -- so the operator flow can be exercised on machines without hardware;
+    # False (PRODUCTION) ends the session as FAILED (exit 1).
+    allow_limited_workflow: bool = False
+
 
 MODE_POLICIES = {
     SystemMode.DEVELOPMENT: ModePolicy(
@@ -91,6 +107,7 @@ MODE_POLICIES = {
         hardware_failure_log_level=logging.WARNING,
         recovery_enabled=False,
         allow_simulated_devices=True,
+        allow_limited_workflow=True,
     ),
     SystemMode.VALIDATION: ModePolicy(
         mode=SystemMode.VALIDATION,
@@ -104,6 +121,7 @@ MODE_POLICIES = {
         recovery_enabled=False,   # "recovery optionally enabled" -- default
                                   # off; override via Settings.RECOVERY_ENABLED_OVERRIDE
         allow_simulated_devices=False,
+        allow_limited_workflow=True,
     ),
     SystemMode.PRODUCTION: ModePolicy(
         mode=SystemMode.PRODUCTION,
@@ -116,6 +134,7 @@ MODE_POLICIES = {
         hardware_failure_log_level=logging.CRITICAL,
         recovery_enabled=True,
         allow_simulated_devices=False,
+        block_startup_on_sweep_fault=True,
     ),
 }
 

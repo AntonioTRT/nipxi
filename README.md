@@ -4,6 +4,8 @@ Automated lithium-ion battery charge/discharge testing using a National Instrume
 
 This sub-repository is self-contained and independent from the main BLOAST project.
 
+> **Entry points:** `test.py` is the engineering console and production entry point (startup safety sweep, reverse-polarity check, `BatteryOperationSequence` stack, traceability). `main.py` is the guided operator workflow (startup safety sweep, hardware availability, group selection, battery presence check, NTC check, execute-test placeholder, session summary) built on the same shared modules; it does not yet execute a test. The legacy `TestExecutor` path is no longer reachable from `main.py`.
+
 ---
 
 ## Table of Contents
@@ -30,6 +32,7 @@ This sub-repository is self-contained and independent from the main BLOAST proje
 20. [Safe Cancellation Architecture](#20-safe-cancellation-architecture)
 21. [State Model](#21-state-model)
 22. [Known Limitations](#22-known-limitations)
+23. [How the System Works](#23-how-the-system-works)
 
 ---
 
@@ -63,8 +66,8 @@ NIPXI automates capacity and calendar-aging tests on up to 8 Li-ion battery chan
                 +--------------------------------------------------+
                 |              Host PC / Control System            |
                 |                                                  |
-                |  test.py  (operator menus and workflows)         |
-                |  main.py  (legacy TestExecutor path)             |
+                |  test.py  (PRODUCTION entry: menus/workflows)    |
+                |  main.py  (LEGACY TestExecutor path)             |
                 |    +-- validate_settings()                       |
                 |    +-- validate_devices_or_raise()  <- startup   |
                 |    |                                   device gate|
@@ -80,12 +83,11 @@ NIPXI automates capacity and calendar-aging tests on up to 8 Li-ion battery chan
                 |   Slot 2:  PXIe-6363  MAIN_DAQ      (active)     |
                 |   Slot 3:  PXI-4065   MAIN_DMM      (active)     |
                 |   Slot 5:  PXIe-4141  PRIMARY_SMU   (active)     |
-                |   Slot 6-8, 17-18: HIGH_POWER_SMU/AUX_SMU_1/2/   |
-                |                    EXPANSION_DAQ/PRECISION_DAQ   |
-                |                    (present, not yet channel-    |
-                |                     assigned -- Section 4)       |
+                |   Slot 6-8: HIGH_POWER_SMU/AUX_SMU_1/AUX_SMU_2   |
+                |             (present; B1 uses AUX_SMU_1)         |
                 |   Slot 11: PXIe-2569  CHASSIS_RELAY_MATRIX (drv) |
-                |   Slot 15: PXIe-4353  TEMP_MODULE (identity only)|
+                |   Slots 15/17/18 (TEMP_MODULE/EXPANSION_DAQ/     |
+                |   PRECISION_DAQ): NOT INSTALLED, disabled        |
                 +---+----------------+-----------+----------------+
                     |                            |
               pyserial / TCP               NI-VISA
@@ -93,7 +95,7 @@ NIPXI automates capacity and calendar-aging tests on up to 8 Li-ion battery chan
        +------------v-------------+
        |  Relay Matrix            |
        |  Ethernet: Numato 32-ch  |  <- PRODUCTION
-       |  Serial:   COM13         |  <- diagnostic only
+       |  Serial:   none (COM13)  |  <- disabled, not installed
        |  NI-SWITCH: PXIe-2569    |  <- implemented, not validated
        |  32 channels, interlocked|
        +------------+-------------+
@@ -137,7 +139,7 @@ Charge ends when the DMM voltage reaches the CV target and the current has taper
 Discharge ends at the end-of-discharge cutoff.
 ```
 
-`main.py` is the legacy `TestExecutor` path: it runs validation and the same hardware shutdown nets, but not the Startup Safety Sweep or the per-iteration supervision.
+`test.py` is the production entry point (the flow above). `main.py` is the guided operator workflow (architecture.md Section 89); it shares the startup sweep, group-hardware resolution, presence and NTC cores with `test.py` but stops at an Execute Test placeholder. The old `TestExecutor` tree is retained in the repository, not invoked by `main.py`.
 
 ---
 
@@ -145,8 +147,8 @@ Discharge ends at the end-of-discharge cutoff.
 
 ```
 nipxi/
-|-- main.py                     Legacy TestExecutor entry point (validation, no startup safety sweep).
-|-- test.py                     Operator entry point: menus, validation, diagnostics, all workflows.
+|-- main.py                     Guided operator workflow entry point (thin: args, logging, run_guided_session()).
+|-- test.py                     PRODUCTION/operator entry point: menus, validation, diagnostics, all workflows.
 |-- requirements.txt
 |
 |-- config/
@@ -161,7 +163,7 @@ nipxi/
 |   |-- relay_factory.py        RelayFactory.create(cfg) -> RelayBase (serial / ethernet / niswitch).
 |   |-- relay_eth.py            PRODUCTION relay: Numato 32-ch Ethernet (NumatoRelayMatrix).
 |   |-- relay_niswitch.py       NI PXIe-2569 relay matrix (NIPXIe2569RelayMatrix), same safety model.
-|   |-- relay_serial.py         Serial relay (COM13) -- diagnostic only.
+|   |-- relay_serial.py         Serial relay (COM13) -- diagnostic only; not installed, config commented out.
 |   |-- relay_matrix.py         Dead/legacy code -- not imported or wired into RelayFactory.
 |   |-- smu.py                  SMU/PSU driver: connect/identify, charge/discharge setpoints, output
 |   |                           enable/disable, measure, verified shutdown.
@@ -191,8 +193,9 @@ nipxi/
 |   |-- test_executor.py / result_manager.py / battery_test.py / charge_cycle.py / discharge_cycle.py /
 |   |   state_machine.py        Legacy main.py path.
 |
-|-- orchestration/              Multi-group concurrent execution (per-group workers, resource ownership,
-|                               fault bus, global emergency stop). See docs/architecture.md.
+|-- orchestration/              Multi-group concurrent execution groundwork (per-group workers, resource ownership,
+|                               fault bus, global emergency stop). concurrent_supervisor.py exists but is NOT wired into
+|                               test.py/main.py and is unvalidated on hardware. See docs/architecture.md.
 |
 |-- data/                       Persistence layer.
 |   |-- storage.py              DataStorage (SQLite) + StorageBackend ABC for the MiniSQL swap.
@@ -238,17 +241,17 @@ Confirmed against the real PXI rack (NI-MAX detection) — `config/devices.py::P
 |------|-------|------|----------|-----------|---------|--------|
 | DAQ (primary) | PXIe-6363 | 2 | `MAIN_DAQ` | NI-DAQmx | `nidaqmx` | `hardware/daq.py::DAQ` (connect/identify/read_channel real; multi-channel read_all_batteries still TODO) |
 | DMM | PXI-4065 | 3 | `MAIN_DMM` | NI-DMM | `nidmm` | `hardware/dmm.py::DMM` (connect/identify/DC voltage measurement real) |
-| SMU / PSU (primary) | PXIe-4141 | 5 | `PRIMARY_SMU` | NI-DCPower | `nidcpower` | `hardware/smu.py::SMU` (connect/identify, charge/discharge setpoints, output enable/disable, measure and verified PMU shutdown are real) — the one SMU `HardwareManager` actually drives |
+| SMU / PSU (primary) | PXIe-4141 | 5 | `PRIMARY_SMU` | NI-DCPower | `nidcpower` | `hardware/smu.py::SMU` (connect/identify, charge/discharge setpoints, output enable/disable, measure and verified PMU shutdown are real) — `HardwareManager`'s default SMU (first listed); the `test.py` workflows resolve the SMU per group |
 | SMU (high power, present, not yet wired to a channel) | PXIe-4139 | 6 | `HIGH_POWER_SMU` | NI-DCPower | `nidcpower` | same `SMU` class, second `SMU_ASSIGNMENTS` entry |
-| SMU (auxiliary, present, not yet wired to a battery channel) | PXI-4130 | 7 | `AUX_SMU_1` | NI-DCPower | `nidcpower` | same `SMU` class -- NI-DCPower channel `"1"` (confirmed on physical hardware, see `smu_channel` below) |
+| SMU (auxiliary; TEMPORARILY assigned as Group B1's SMU in `config/devices.py`) | PXI-4130 | 7 | `AUX_SMU_1` | NI-DCPower | `nidcpower` | same `SMU` class -- NI-DCPower channel `"1"` (confirmed on physical hardware, see `smu_channel` below) |
 | SMU (auxiliary, present, not yet wired to a battery channel) | PXI-4130 | 8 | `AUX_SMU_2` | NI-DCPower | `nidcpower` | same `SMU` class -- NI-DCPower channel `"1"` (confirmed on physical hardware, see `smu_channel` below) |
 | Relay/switch (100 SPST; driver implemented, not assigned to any group, never run on the real card) | PXIe-2569 | 11 | `CHASSIS_RELAY_MATRIX` | NI-SWITCH | `niswitch` | `hardware/relay_niswitch.py::NIPXIe2569RelayMatrix` (relay type `niswitch`); requires the `niswitch` package, not installed on the dev PC. The Numato Ethernet relay remains the production path |
-| Temperature module (present, not yet wired into any driver) | PXIe-4353 + TB-4353/0 | 15 | `TEMP_MODULE` | NI-DAQmx | `nidaqmx` | none yet — likely real source for the currently-stubbed per-channel `t_c` reading in `charge_cycle.py`/`discharge_cycle.py` |
-| DAQ (expansion, present, not wired into `HardwareManager`) | PXIe-6368 | 17 | `EXPANSION_DAQ` | NI-DAQmx | `nidaqmx` | same `DAQ` class, second `DAQ_CONFIGS` entry |
-| DAQ (precision, present, not wired into `HardwareManager`) | PXIe-6365 | 18 | `PRECISION_DAQ` | NI-DAQmx | `nidaqmx` | same `DAQ` class, third `DAQ_CONFIGS` entry |
+| Temperature module (**NOT INSTALLED** — entry commented out in `config/devices.py`) | PXIe-4353 + TB-4353/0 | 15 | `TEMP_MODULE` | NI-DAQmx | `nidaqmx` | none — NTC temperature is read through `MAIN_DAQ` (see architecture.md Section 58) |
+| DAQ (expansion; **NOT INSTALLED** — entry commented out in `config/devices.py`) | PXIe-6368 | 17 | `EXPANSION_DAQ` | NI-DAQmx | `nidaqmx` | same `DAQ` class if re-enabled |
+| DAQ (precision; **NOT INSTALLED** — entry commented out in `config/devices.py`) | PXIe-6365 | 18 | `PRECISION_DAQ` | NI-DAQmx | `nidaqmx` | same `DAQ` class if re-enabled |
 | GPIB instrument (unconfirmed) | — | GPIB0 (NI-488.2) | `UNCONFIRMED_GPIB_INSTRUMENT` | GPIB | — | none — likely candidate for the electronic load/power supply in `equipment_Requirement.md`, model not yet confirmed |
 | Relay (Ethernet) | **Numato Lab 32-Channel Ethernet Relay Module (RELAY32ETHRL00) — PRODUCTION** | — (Ethernet, not a PXI slot) | `MATRIX_NUMATO_201`, `MATRIX_NUMATO_202` | TCP/Telnet | stdlib `socket` | `hardware/relay_eth.py::NumatoRelayMatrix` |
-| Relay (serial, COM13) | Diagnostic only — NOT the production control path | — | `MAIN_MATRIX` | pyserial | `pyserial` | `hardware/relay_serial.py::SerialRelay` |
+| Relay (serial, COM13) | Diagnostic only — NOT the production control path; **commented out in `config/devices.py`** (not installed, no serial relay configured) | — | `MAIN_MATRIX` | pyserial | `pyserial` | `hardware/relay_serial.py::SerialRelay` |
 | Battery Hub PCB | BLOSS Hub Rev A | — | — | — | — | — |
 
 **Production relay hardware (validated):** Numato Lab 32 Channel Ethernet Relay Module, reachable over Ethernet/Telnet — ping, web interface, Telnet login, relay commands, and relay state readback have all been confirmed working. Validated settings:
@@ -260,9 +263,9 @@ Confirmed against the real PXI rack (NI-MAX detection) — `config/devices.py::P
 | Username | `admin` | `admin` |
 | Password | `admin` | `admin` |
 
-Production architecture path: `test.py` workflows (and the legacy `main.py`) `-> HardwareManager -> RelayFactory -> NumatoRelayMatrix -> Numato Relay`.
+Production architecture path: `test.py` workflows (production entry point; the legacy `main.py` uses the same chain) `-> HardwareManager -> RelayFactory -> NumatoRelayMatrix -> Numato Relay`.
 
-Serial COM13 (`hardware/relay_serial.py` / `RELAY_CONFIG`) exists only for bench diagnostics and is never selected by `main.py` or `test.py`'s "Run Main Test" — see [Section 9](#9-relay-architecture) and [docs/architecture.md](docs/architecture.md).
+Serial COM13 (`hardware/relay_serial.py` / `RELAY_CONFIG`) exists only for bench diagnostics, is currently commented out in `config/devices.py` (not installed), and is never selected by `main.py` or `test.py`'s "Run Main Test" — see [Section 9](#9-relay-architecture) and [docs/architecture.md](docs/architecture.md).
 
 **BLOSS Hub PCB specs:**
 - 8x Li-ion channels, JST BM8 connectors
@@ -332,11 +335,12 @@ pip install -r requirements.txt
 # 5. Run the test framework to verify hardware
 python test.py
 
-# 6. Run the application (legacy TestExecutor path: no startup safety sweep and none of the
-#    run supervision in architecture.md Section 85 -- operational workflows run from test.py)
+# 6. Run the guided operator workflow (architecture.md Section 89; operator screens on the
+#    console, logging to logs/nipxi.log; exit codes 0 ok, 1 failed, 2 warnings, 3 cancelled)
 python main.py
-python main.py --channels 1 2 3   # test only channels 1, 2, 3
 python main.py --dry-run           # no hardware, config validation only
+python main.py --show-topology     # read-only topology report
+python main.py --channels 1 2 3    # DEPRECATED: legacy option, currently ignored (a notice is shown)
 ```
 
 **First-time checklist:**
@@ -374,7 +378,7 @@ Global parameters for the test system. Class-level attributes on `Settings`.
 |-----------|---------|-------------|
 | `CHARGE_CURRENT_A` | `0.5` A | Constant-current phase target |
 | `CHARGE_VOLTAGE_V` | `4.2` V | Constant-voltage phase target |
-| `CHARGE_CUTOFF_A` | `0.05` A | End-of-charge: current taper threshold |
+| `CHARGE_CUTOFF_A` | `0.15` A | End-of-charge: current taper threshold (HUB datasheet termination, 150 mA) |
 | `CHARGE_TIMEOUT_S` | `7200` s | Maximum charge duration (2 hours) |
 
 **Discharge parameters (CC):**
@@ -385,8 +389,7 @@ Global parameters for the test system. Class-level attributes on `Settings`.
 | `DISCHARGE_CUTOFF_V` | `3.0` V | End-of-discharge voltage |
 | `DISCHARGE_TIMEOUT_S` | `7200` s | Maximum discharge duration |
 
-> **Note:** `DISCHARGE_CUTOFF_V` (3.0 V) is currently below `BAT_VOLTAGE_MIN` (3.5 V).
-> Verify which limit applies to your battery chemistry and update accordingly.
+> **Note:** `DISCHARGE_CUTOFF_V` (3.0 V) is a global fallback *target* and is deliberately below `BAT_VOLTAGE_MIN` (3.5 V, the global floor); the effective cutoff is clamped to the active floor (the floor always wins). See docs/architecture.md Section 30 and docs/CONFIGURATION.md for the complete settings reference.
 
 **PXI hardware (simulation mode only -- resource strings live in `config/devices.py`, see 7.2):**
 
@@ -462,7 +465,7 @@ RELAY_CONFIG = {
 }
 ```
 
-**Ethernet relay configuration (Numato Lab 32-Channel Ethernet Relay Module -- PRODUCTION):** two units, static IPs, DHCP disabled on both (finalized NIPXI network plan). Devices are named after their static IP's last octet (`MATRIX_NUMATO_<octet>`) for easier hardware ID/troubleshooting/rack labeling. `NUMATO_RELAY_MATRIX_CONFIG`, `MAIN_MATRIX_ETH`, and `AUX_MATRIX_ETH_1` are kept as backward-compat aliases (`MAIN_MATRIX_ETH`/`NUMATO_RELAY_MATRIX_CONFIG` -> `MATRIX_NUMATO_201`, `AUX_MATRIX_ETH_1` -> `MATRIX_NUMATO_202`) for any legacy code that still imports the old names.
+**Ethernet relay configuration (Numato Lab 32-Channel Ethernet Relay Module -- PRODUCTION):** `ETHERNET_DEVICES` defines `MATRIX_NUMATO_201`, `_202` and `_203` (static IPs, DHCP disabled; only `_201`/`_202` are documented as validated -- `_202` drives Group B1, `_201` carries B1's sense routing). Devices are named after their static IP's last octet (`MATRIX_NUMATO_<octet>`) for easier hardware ID/troubleshooting/rack labeling. `NUMATO_RELAY_MATRIX_CONFIG`, `MAIN_MATRIX_ETH`, and `AUX_MATRIX_ETH_1` are kept as backward-compat aliases (`MAIN_MATRIX_ETH`/`NUMATO_RELAY_MATRIX_CONFIG` -> `MATRIX_NUMATO_201`, `AUX_MATRIX_ETH_1` -> `MATRIX_NUMATO_202`) for any legacy code that still imports the old names.
 
 ```python
 ETHERNET_DEVICES = {
@@ -1244,11 +1247,20 @@ except ValidationError as e:
 
 ### 13.1 Run a test
 
+`test.py` is the production/operator entry point (startup safety sweep, reverse-polarity check, Sequence stack, traceability):
+
 ```bash
-# Full test on all channels (default: channels 1-8)
+python test.py
+# Main Menu -> Run Main Test -> Monitor / Charge / Discharge / Cycle Battery
+```
+
+`main.py` is the **LEGACY** `TestExecutor` workflow (no startup safety sweep, no polarity verification; not the recommended operational path). Kept for reference/validation only:
+
+```bash
+# Legacy: full test on all channels (default: channels 1-8)
 python main.py
 
-# Test only channels 1, 2, and 3
+# Legacy: test only channels 1, 2, and 3
 python main.py --channels 1 2 3
 
 # Validate configuration without connecting hardware
@@ -1559,10 +1571,9 @@ from `PXI_SLOTS` (see [Section 4](#4-supported-hardware)).
 - Verify port 23 is open: `telnet 192.168.1.50 23` (Windows: enable Telnet client first)
 - Default credentials: `admin` / `admin` (check Numato documentation to change them)
 
-**`ValidationError: DISCHARGE_CUTOFF_V (3.0) < BAT_VOLTAGE_MIN (3.5)`**  
-This is a known configuration cross-check warning. Verify which value is correct for  
-your battery chemistry: if cells should not be discharged below 3.5 V, raise  
-`DISCHARGE_CUTOFF_V` to 3.5 V. If 3.0 V is intentional, update `BAT_VOLTAGE_MIN`.
+**`Discharge Cutoff: Target 3.0 V < floor 3.5 V`** (Configuration Validation, reported as OK)  
+Informational, not an error: `DISCHARGE_CUTOFF_V` is a discharge target and the effective  
+cutoff is clamped to the floor (`BAT_VOLTAGE_MIN` or the battery's own `voltage_min_v`).
 
 **Pre-flight blocks with FAIL**  
 Run "Startup Device Validation" (menu item 3) to see the specific failing parameter -- `preflight_check()` prints the failing item's name before blocking the menu either way.
@@ -1784,6 +1795,143 @@ Remaining gaps after the safety shutdown phase. The full register (S-1 to S-18, 
 - **A second Ctrl+C is ignored** while an operation is cancelling; there is no escalation.
 - **`logging.disable(logging.CRITICAL)`** in `test.py` suppresses log output while running under `test.py`, and `raw_hardware_log` disables itself silently if it cannot write.
 - **Not coverable from software:** `SIGKILL`, BSOD, PC power loss, native driver crash. Whether the Numato keeps or drops its state on loss of link and whether the 2569 relays are latching are unverified bench questions.
+
+---
+
+## 23. How the System Works
+
+This section follows one test from start to finish. It describes what the code does today. Where behavior has not been confirmed on a real battery, that is stated.
+
+### 23.1 Starting and configuring a test
+
+- Tests are started from the engineering console (`test.py`): Run Main Test, then Monitor, Charge, Discharge or Cycle Battery. The guided operator entry point (`main.py`) does not start a test yet. It stops at a placeholder after the presence and NTC checks.
+- At startup the system validates the configuration and runs a safety sweep. Every relay matrix and SMU is forced to a safe state and checked.
+- The operator selects only a group, then a position (1 to 8) or ALL. Setpoints and battery type come from engineering configuration, never from operator input.
+- Before any hardware is touched, the system validates the group's configuration. It checks the group setup, the battery limits and that the SMU can deliver the requested current. A bad configuration stops the test at this point.
+- A confirmation screen shows battery type, capacity, group, position, voltage limits, setpoints, temperature limit and timeouts. Declining ends the test with no hardware touched.
+
+### 23.2 Identifying and selecting a battery
+
+- The system does not read an identity from the battery. A battery is defined by its group and position.
+- Each group is tied to one relay matrix, one SMU, one DMM, one DAQ, one battery type and one test recipe.
+- Each position maps to one relay and one NTC input.
+- Battery type determines the safety limits that apply during the test.
+- Today only group B1 is enabled, with HUB batteries. The other groups are disabled placeholders.
+
+### 23.3 Checks before the battery is connected
+
+- Hardware is connected and every relay is confirmed open.
+- The database is opened. The system refuses to start if free disk space is too low.
+- A run record is created with the battery, group, position and hardware details.
+- Presence check:
+  - The position relay is briefly closed and the DMM reads the voltage with the SMU off. The relay is then reopened.
+  - A reading above 0.5 V counts as battery present.
+  - A reading between -0.5 V and +0.5 V counts as battery absent.
+  - A reading below -0.5 V counts as reversed polarity.
+- NTC check:
+  - The temperature sensor on the selected position is read.
+  - A missing or shorted sensor is flagged.
+- A missing battery, or a missing or faulty NTC on the selected position, blocks the test. The result is recorded as skipped.
+- Reversed polarity does not block at this stage. The polarity check in 23.4 handles it.
+- Only the selected position can block the run. NTC readings of the other positions in the group are recorded for information only.
+- If the DMM or DAQ cannot be read, the system does not treat that as "missing". A DAQ communication failure on the selected position is treated as a station fault and aborts the run.
+
+### 23.4 Connecting the battery
+
+- The position relay is closed. Only that relay is closed at any time, and the system verifies this by reading the relay state back.
+- The system waits a fixed 2 seconds after every relay switch.
+- On the group with sense routing (B1), a second relay on the other matrix routes the DMM sense line to the battery. This is done once for the whole test.
+- With the SMU still off, the DMM reads the battery voltage again. This reading is stored as the initial voltage.
+- If the voltage is below -0.5 V, the test stops as a reverse-polarity safety violation before the SMU is enabled.
+- The SMU is then configured and enabled. After a 5 second stabilization wait, sampling starts.
+
+### 23.5 Charging
+
+- The SMU is set to a constant current with a voltage limit (the CV target). Both come from the group's recipe.
+- Constant-voltage behavior is the SMU holding its voltage limit while the current falls. There is no software loop for this.
+- Charging ends when both conditions are true: the DMM voltage is at or above the CV target, and the current has fallen to the cutoff (0.15 A by default).
+- Charging times out after 2 hours by default, or after the shorter validation timeout set for the group.
+- If the battery appears to be removed, the test fails and is not reported as complete. This is detected as a sudden jump from full charge current straight to end-of-charge.
+- **Status:** constant current was confirmed on a real battery at 100 mA only. At 500 mA and above the SMU reached its voltage limit before the commanded current. The current-to-voltage transition, the current taper and a real end-of-charge have not been demonstrated on a battery.
+
+### 23.6 Discharging
+
+- The SMU acts as a current sink at the recipe current.
+- Discharge ends when the DMM voltage falls to the cutoff. The cutoff is never lower than the battery's safety minimum voltage.
+- Discharge times out like charge does.
+- **Status:** implemented, but not yet validated on a real battery.
+
+### 23.7 Cycling
+
+- Cycle Battery runs charge, then a rest (60 seconds by default), then discharge. This repeats for the configured number of cycles.
+- Each phase is a complete charge or discharge run with its own record. If any phase fails, no further phases run.
+- **Status:** implemented, not yet validated on a real battery.
+
+### 23.8 Monitoring only
+
+- Monitor Battery closes the relay and reads voltage and temperature until the operator stops it. It never enables the SMU.
+
+### 23.9 How measurements are taken
+
+- Sampling runs at about 1 Hz.
+- Voltage comes from the DMM. It is the only voltage used for decisions.
+- Current comes from the SMU's own measurement.
+- Temperature comes from the NTC on the selected position, read through the DAQ and converted to degrees C.
+- The SMU's own voltage reading is stored and shown for reference. No decision uses it.
+- If a DMM read fails, the system retries on the next sample. After a set number of consecutive failures the run aborts. A failed NTC read only degrades temperature monitoring, unless the configured NTC-loss policy says otherwise. By default it only warns.
+
+### 23.10 Checks on every sample
+
+- Order per sample: cancel request, periodic supervision, measure, frozen-signal check, limit check, store, display, completion check.
+- The limit check compares voltage, current and temperature against the battery type's limits. Any breach stops the test.
+- A value that stays exactly the same for too long (voltage, current or NTC) also stops the test. The thresholds are uncalibrated starting values.
+
+### 23.11 When something goes wrong
+
+- Hardware is made safe first. Record-keeping happens afterward.
+- The shutdown order is:
+  1. Zero the SMU setpoint, then switch the SMU output off and verify it.
+  2. Open all relays and verify.
+  3. Write the stop reason and the final run record.
+- Ctrl+C is handled the same way but is recorded as an operator stop, not a failure.
+- If the SMU cannot be verified off, the system opens the relays, shows a safety fault screen, saves the fault and waits for the operator to acknowledge it.
+- Problems are classified as either battery problems or station problems:
+  - A battery problem is an absent battery, a timeout or a limit breach. In ALL mode that position fails and the next one starts.
+  - A station problem is a relay, SMU, DMM, DAQ, storage or watchdog fault, or an unknown error. It stops the whole group run.
+- A later bookkeeping failure, such as a database error, cannot skip the hardware shutdown.
+- A hard process kill, a PC crash or a power loss cannot be handled by software.
+
+### 23.12 Saving results
+
+- Every sample is saved immediately to the database. It stores voltage, current, temperature, phase, the DMM and SMU readings, and group and position.
+- The run record stores the battery, group, position, hardware used, initial and final voltage, result and stop reason.
+- A post-run label is added for information only. Examples are "already charged", "possibly empty position" and "normal charge behavior". It never changes the result.
+- A step-by-step event log records configuration, relay actions, SMU enable and disable, sense routing, warnings and the shutdown sequence.
+- Each run gets a global run number. The final voltage is read after shutdown, with the relay open. The run summary and execution state are stored, and a summary is printed.
+- The operator sees a live screen with the readings, elapsed time and timeouts.
+
+### 23.13 Disconnecting after the test
+
+- On normal completion:
+  1. The SMU output is switched off and verified.
+  2. The position relay is opened.
+  3. The sense route is released.
+  4. The SMU setpoint is zeroed as an extra precaution.
+- On every exit, the final teardown verifies the SMU is off and all relays are open before disconnecting. A safe-state check also runs after the workflow.
+- Relays never open while the SMU is still sourcing.
+
+### 23.14 Running all positions in a group
+
+- In ALL mode, Charge and Discharge run the positions one after another, never in parallel.
+- Each position goes through the full sequence above and gets its own run record. A group summary is printed at the end.
+
+### 23.15 Planned or not available
+
+- Running several groups at the same time. The supporting code exists but is not connected.
+- An Execute Test step in the guided entry point.
+- Automatic resume after a crash. The last known position is only displayed.
+- Detection of a stuck or welded relay.
+- A constant-voltage charge mode other than the SMU's voltage limit.
 
 ---
 

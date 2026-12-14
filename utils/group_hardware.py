@@ -53,6 +53,16 @@ def resolve_group_hardware(group: str, required_roles=("relay_matrix", "smu", "d
     resolution -- e.g. a non-interactive caller that wants to construct
     its own error instead.
     """
+    # Soft block from the Startup Safety Sweep (utils/startup_faults.py): refuse a group whose
+    # SMU / relay matrix / sense matrix failed verification, before anything is touched.
+    from utils import startup_faults
+    blocked = startup_faults.blocked_reasons_for_group(group)
+    if blocked:
+        if on_fail is not None:
+            on_fail(f"\n[FAIL] Group {group} is BLOCKED by the Startup Safety Sweep -- "
+                     f"{'; '.join(blocked)}. Resolve the fault and restart. Aborting, no hardware activated.")
+        return None
+
     hw = dev_cfg.hardware_for_group(group)
     missing = missing_hardware_roles(hw, required_roles=required_roles)
     if missing:

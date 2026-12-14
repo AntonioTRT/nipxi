@@ -442,7 +442,7 @@ See `docs/architecture.md` Section 22 for full rationale.
   relay-only path.
 - The previous `run_main_test()` body (`TestExecutor`/`ResultManager`, the
   same path `main.py` uses) was retired from this menu entry in favor of
-  the new submenu; `main.py`'s own production path is untouched.
+  the new submenu; `main.py`'s own (legacy) path is untouched.
 
 ### Verification
 
@@ -788,8 +788,9 @@ section above still holds the full technical detail.
 
 - Real Charge/Discharge/Cycle Battery current sourcing -- `SMU.set_charge_mode()`/
   `set_discharge_mode()`/`output_enable()`/`measure()` beyond bench DC
-  voltage sourcing, and `DAQ.read_all_batteries()` multi-channel acquisition,
-  remain placeholders (see `docs/TODO.md`).
+  voltage sourcing (SUPERSEDED: implemented later, see the SMU implementation
+  milestone and architecture.md Section 36), and `DAQ.read_all_batteries()`
+  multi-channel acquisition (still a stub), were placeholders at this point.
 - NTC temperature read (`t_c = None` in `ChargeCycle`/`DischargeCycle`/
   `MonitorBatterySequence`).
 - Physical rack validation of Monitor Battery on real Group A hardware
@@ -811,10 +812,9 @@ several architecture decisions were formalized and one live gap fixed.
 - `hardware/smu.py` re-confirmed: only `output_disable()`/
   `verify_output_disabled()`/`emergency_output_off()`/`source_dc_voltage_point()`
   are real; `set_charge_mode()`/`set_discharge_mode()`/`output_enable()`/
-  `measure()` remain stubs (log-only or fixed-zero return), unchanged since
-  the prior review. This confirms real SMU sourcing capability, not
-  ChargeSequence orchestration, is the correct next step. See
-  `docs/architecture.md` Section 29.
+  `measure()` were stubs (log-only or fixed-zero return) at that point.
+  SUPERSEDED: all four are now implemented (architecture.md Section 36);
+  Section 29 now carries the current status.
 - **Fix:** `DischargeCycle.run()` previously resolved its EOD cutoff voltage
   without regard to the active safety floor. Now resolves a discharge TARGET
   (`DISCHARGE_CUTOFF_V`/`battery_cfg["voltage_min_v"]`, a cycle objective)
@@ -1512,8 +1512,8 @@ was changed to produce or act on this review.
   one base class (`BatteryOperationSequence`), one shutdown path, one
   safety class, one database path, one traceability path, one
   cancellation path.
-- **Found a real reuse gap:** `main.py` (the actual production entry
-  point) still runs a second, live charge/discharge implementation
+- **Found a real reuse gap:** `main.py` (the LEGACY entry point -- `test.py`
+  is the production/operator entry point) still runs a second, live charge/discharge implementation
   (`TestExecutor`/`BatteryTestSequence`/`ChargeCycle`/`DischargeCycle`)
   with no reverse-polarity protection and no Milestone II traceability.
   A Runtime built on `ChargeSequence`/`DischargeSequence` alone would
@@ -2305,6 +2305,12 @@ Milestone XIX already pointed at, now with the `run_summary` granularity
 question it flagged resolved in practice (each position's own row,
 confirmed workable end-to-end by this milestone's own Group -> ALL
 implementation).
+
+---
+
+## Guided Operator Workflow (main.py) -- P0-P3 (2026-10-31)
+
+Shared foundation extracted from `test.py` (startup flow, preflight, scan cores, prompts, result types), then `main.py` reduced to args + logging + `run_guided_session()`: startup safety sweep, hardware availability, ENTER, single group selection, battery presence check, NTC check, Execute Test placeholder, session summary; console logging disabled for `main.py` (operator screens only, log to file). Exit codes 0/1/2/3 (2 = success with warnings or limited functionality); with no ready group DEVELOPMENT/VALIDATION run a limited workflow (steps SKIPPED), PRODUCTION stays a hard stop. Details: `docs/architecture.md` Section 89. Status: implemented and unit-tested (901 tests); NOT yet validated on the rack; P4 (legacy retirement) on hold until it is.
 
 ---
 

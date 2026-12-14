@@ -260,50 +260,27 @@ def _print_device_config(name: str, cfg: dict):
 
 
 # =============================================================================
-# Result types
+# Result types -- shared implementation in test_control/check_result.py (re-exported
+# here under the original names; every caller and test keeps using these).
 # =============================================================================
 
-class Status:
-    PASS    = "PASS"
-    WARNING = "WARNING"
-    FAIL    = "FAIL"
-
-
-class TestResult:
-    def __init__(self, status: str, module: str, device: str,
-                 config_ref: str, details: str = "", raw: dict | None = None):
-        self.status     = status
-        self.module     = module
-        self.device     = device
-        self.config_ref = config_ref
-        self.details    = details
-        # Optional structured raw diagnostic values (e.g. expected/actual
-        # relay bitmasks) -- opt-in per call site, never printed to console
-        # (details already carries the human-readable summary); persisted
-        # as JSON in test_execution_step.raw_data by
-        # data/test_execution_log.py so a historical record can be
-        # root-caused without the original console output. None for every
-        # existing call site that doesn't pass raw= -- fully backward
-        # compatible.
-        self.raw        = raw
-
-    def print_detail(self):
-        tag = {"PASS": "PASS", "WARNING": "WARN", "FAIL": "FAIL"}[self.status]
-        print(f"  {_menu_status.style(f'[{tag}]', _menu_status.result_style(self.status))} {self.device}")
-        print(f"         Config : {self.config_ref}")
-        if self.details:
-            for line in self.details.splitlines():
-                print(f"         {line}")
-
-
-def _ok(module, device, ref, detail="", raw=None):
-    return TestResult(Status.PASS, module, device, ref, detail, raw=raw)
-
-def _warn(module, device, ref, detail, raw=None):
-    return TestResult(Status.WARNING, module, device, ref, detail, raw=raw)
-
-def _fail(module, device, ref, detail, raw=None):
-    return TestResult(Status.FAIL, module, device, ref, detail, raw=raw)
+from test_control.check_result import Status, TestResult  # noqa: E402,F401
+from test_control.check_result import ok as _ok, warn as _warn, fail as _fail  # noqa: E402,F401
+from test_control.preflight import (  # noqa: E402
+    PREFLIGHT_LABELS as _SHARED_PREFLIGHT_LABELS,
+    config_validation_results as _shared_config_validation_results,
+    device_validation_results as _shared_device_validation_results,
+    run_preflight as _shared_run_preflight,
+)
+from test_control.operator_prompts import (  # noqa: E402
+    confirm_operation as _shared_confirm_operation,
+    select_battery_group as _shared_select_battery_group,
+    select_group_with_hardware_summary as _shared_select_group_with_hardware_summary,
+)
+from test_control.group_scans import (  # noqa: E402
+    run_monitor_battery_scan as _shared_run_monitor_battery_scan,
+    run_ntc_group_scan as _shared_run_ntc_group_scan,
+)
 
 
 # =============================================================================
@@ -315,95 +292,11 @@ def test_configuration():
     Validate config/settings.py and config/devices.py.
     Also runs utils/validators.validate_settings() against real config.
     No hardware communication -- safe offline.
+
+    Thin wrapper: the checks live in test_control/preflight.py::
+    config_validation_results() (shared with the guided main.py flow).
     """
-    results = []
-
-    # PXI resource strings are validated below, from config/devices.py
-    # (SMU_ASSIGNMENTS/DAQ_CONFIG/DMM_CONFIG) -- that is their single source
-    # of truth; config/settings.py no longer duplicates them (see the
-    # "SMU / DAQ / DMM configs" block further down).
-
-    # -- Relay COM port --------------------------------------------------------
-    ref = "config/settings.py -> RELAY_COM_PORT"
-    if not Settings.RELAY_COM_PORT:
-        results.append(_fail("Configuration", "RELAY_COM_PORT", ref, "Empty"))
-    elif not Settings.RELAY_COM_PORT.startswith("COM"):
-        results.append(_warn("Configuration", "RELAY_COM_PORT", ref,
-                              f"'{Settings.RELAY_COM_PORT}' may not be a valid COM port"))
-    else:
-        results.append(_ok("Configuration", "RELAY_COM_PORT", ref, Settings.RELAY_COM_PORT))
-
-    # -- Battery position ownership --------------------------------------------
-    ref = "config/devices.py -> BATTERY_GROUPS[...]['positions']"
-    required = ["relay_address", "daq_voltage_ch", "daq_current_ch",
-                "daq_ntc_ch", "fuse_rating_a"]
-    broken = False
-    total = 0
-    for group, grp in dev_cfg.BATTERY_GROUPS.items():
-        for pos, ch in grp.get("positions", {}).items():
-            total += 1
-            missing = [k for k in required if k not in ch]
-            if missing:
-                results.append(_fail("Configuration", f"{group}_POS{pos}", ref,
-                                     f"Missing keys: {missing}"))
-                broken = True
-    if not broken:
-        results.append(_ok("Configuration", "BATTERY_GROUPS positions", ref,
-                           f"{total} position(s) defined across {len(dev_cfg.BATTERY_GROUPS)} groups"))
-
-    # -- SMU / DAQ / DMM configs (config/devices.py is the single source of
-    #    truth for these VISA resource strings -- config/settings.py does
-    #    not duplicate them) --------------------------------------------------
-    for name, cfg in [("SMU_ASSIGNMENTS", next(iter(dev_cfg.SMU_ASSIGNMENTS.values()), {})),
-                      ("DAQ_CONFIG",      dev_cfg.DAQ_CONFIG),
-                      ("DMM_CONFIG",      dev_cfg.DMM_CONFIG)]:
-        ref = f"config/devices.py -> {name}"
-        res = cfg.get("resource")
-        if not res:
-            results.append(_fail("Configuration", name, ref, "Missing 'resource' key"))
-        elif not res.startswith("PXI"):
-            results.append(_warn("Configuration", name, ref,
-                                 f"'{res}' does not look like a PXI resource string"))
-        else:
-            results.append(_ok("Configuration", name, ref,
-                               f"{res} / {cfg.get('model', '?')}"))
-
-    # -- Value sanity via validate_settings() ---------------------------------
-    ref = "utils/validators.validate_settings()"
-    try:
-        from utils.validators import validate_settings
-        validate_settings(Settings)
-        results.append(_ok("Configuration", "validate_settings", ref, "All checks passed"))
-    except Exception as e:
-        results.append(_fail("Configuration", "validate_settings", ref, str(e)))
-
-    # -- Voltage / current cross-checks ---------------------------------------
-    ref = "config/settings.py -> limits"
-    if Settings.CHARGE_VOLTAGE_V > Settings.BAT_VOLTAGE_MAX:
-        results.append(_warn("Configuration", "Charge Voltage", ref,
-                             f"CHARGE_VOLTAGE_V ({Settings.CHARGE_VOLTAGE_V}) > MAX ({Settings.BAT_VOLTAGE_MAX})"))
-    else:
-        results.append(_ok("Configuration", "Charge Voltage", ref,
-                           f"{Settings.CHARGE_VOLTAGE_V} V <= {Settings.BAT_VOLTAGE_MAX} V"))
-
-    # DISCHARGE_CUTOFF_V is a discharge TARGET (cycle objective), not the
-    # safety floor -- BAT_VOLTAGE_MIN is. It is expected and fine for the
-    # target to sit below the global floor; DischargeSequence.run() (and,
-    # for group-based test_setpoints, the Safety Monitor Simulator's own
-    # _discharge_phase_steps()) clamps the effective cutoff to
-    # max(target, floor) so the safety limit always wins regardless. See
-    # docs/architecture.md Section 30 "Discharge Cutoff Policy" -- this is
-    # informational, not a misconfiguration.
-    if Settings.DISCHARGE_CUTOFF_V < Settings.BAT_VOLTAGE_MIN:
-        results.append(_ok("Configuration", "Discharge Cutoff", ref,
-                           f"Target {Settings.DISCHARGE_CUTOFF_V} V < floor "
-                           f"{Settings.BAT_VOLTAGE_MIN} V -- floor takes priority "
-                           "(effective cutoff clamped to the floor by design)"))
-    else:
-        results.append(_ok("Configuration", "Discharge Cutoff", ref,
-                           f"{Settings.DISCHARGE_CUTOFF_V} V"))
-
-    return results
+    return _shared_config_validation_results()
 
 
 # =============================================================================
@@ -4653,29 +4546,18 @@ def print_summary(all_results):
 
 def test_device_validation():
     """
-    Startup device validation (utils/device_validator.py): every configured
-    device in config/devices.py can be instantiated, required fields are
-    present, no duplicate names/VISA resources/IP addresses/COM ports/relay
-    identifiers exist, relay count is consistent (num_channels ==
-    channel_count == Settings.RELAY_COUNT), and every relay 'type' is
-    registered in RelayFactory.
+    Startup device validation (utils/device_validator.py): construction-only checks of
+    every configured device -- no connect(), no hardware communication. Runs first in
+    preflight_check(), before the menu is shown.
 
-    Construction only -- no connect() is called, no hardware communication
-    is attempted. This runs first in preflight_check(), before the menu (and
-    therefore before Hardware Discovery or any other test) is shown.
+    Thin wrapper over test_control/preflight.py::device_validation_results().
     """
-    from utils.device_validator import validate_devices
-    ref = "utils/device_validator.py -> validate_devices(config.devices)"
-    errors = validate_devices(dev_cfg)
-    if not errors:
-        return [_ok("Device Validation", "config/devices.py", ref,
-                    "All configured devices passed startup validation")]
-    return [_fail("Device Validation", "config/devices.py", ref, e) for e in errors]
+    return _shared_device_validation_results()
 
 
 #: Operator-facing area names for preflight_check()'s status lines, keyed by
 #: TestResult.module. Any other module is shown under its own name.
-_PREFLIGHT_LABELS = {"Configuration": "Configuration", "Device Validation": "Devices"}
+_PREFLIGHT_LABELS = _SHARED_PREFLIGHT_LABELS
 
 
 def preflight_check():
@@ -4684,32 +4566,12 @@ def preflight_check():
     already did: Settings-level validation (test_configuration) PLUS
     device-level validation (test_device_validation) -- both before any
     hardware communication, and before Hardware Discovery or any other test.
+
+    Thin wrapper over test_control/preflight.py::run_preflight(); the results are
+    built HERE from this module's own test_configuration()/test_device_validation()
+    so they remain the patch points tests rely on.
     """
-    results = test_configuration() + test_device_validation()
-
-    # One status line per validation area (OK / WARNING / FAIL, only the word
-    # colored), followed by the non-PASS details of that area.
-    by_module = {}
-    for r in results:
-        by_module.setdefault(r.module, []).append(r)
-    for module, group in by_module.items():
-        label = _PREFLIGHT_LABELS.get(module, module)
-        group_failures = [r for r in group if r.status == Status.FAIL]
-        group_warnings = [r for r in group if r.status == Status.WARNING]
-        if group_failures:
-            word, status = "FAIL", _menu_status.FAILED
-        elif group_warnings:
-            word, status = "WARNING", _menu_status.PARTIAL
-        else:
-            word, status = "OK", _menu_status.VERIFIED
-        print(_menu_status.status_line(label, word, status))
-        for r in group_failures + group_warnings:
-            tag = "FAIL" if r.status == Status.FAIL else "WARN"
-            print(f"    {_menu_status.style(f'[{tag}]', _menu_status.result_style(r.status))} "
-                  f"{r.device}: {r.details.splitlines()[0]}")
-
-    failures = [r for r in results if r.status == Status.FAIL]
-    return results, len(failures) == 0
+    return _shared_run_preflight(test_configuration() + test_device_validation())
 
 
 # =============================================================================
@@ -4752,23 +4614,7 @@ def _select_battery_group():
     separately chosen at runtime -- see docs/architecture.md "Battery
     Group Test Configuration Architecture".
     """
-    names = list(dev_cfg.BATTERY_GROUPS.keys())
-    print("\nSelect Battery Group")
-    for name in names:
-        grp = dev_cfg.BATTERY_GROUPS[name]
-        status = "" if grp["enabled"] else "  (not yet wired for battery routing)"
-        size = dev_cfg.group_size(name)
-        positions_label = f"Positions 1-{size}" if size else "(no positions configured)"
-        print(f"  {name}. {positions_label}{status}")
-    choice = input("\nGroup: ").strip().upper()
-    grp = dev_cfg.BATTERY_GROUPS.get(choice)
-    if grp is None:
-        print("Invalid selection.")
-        return None
-    if not grp["enabled"]:
-        print(f"Group {choice} is not yet wired for battery routing -- cannot select.")
-        return None
-    return choice
+    return _shared_select_battery_group()
 
 
 def _select_battery_position(group: str, allow_all: bool = False):
@@ -4852,31 +4698,8 @@ def _select_group_with_hardware_summary(required_roles=("relay_matrix", "smu", "
     None if the operator cancels at the Group prompt itself (invalid
     input / no groups enabled).
     """
-    while True:
-        group = _select_battery_group()
-        if group is None:
-            return None
-
-        resolved = _resolve_group_hardware(group, required_roles=required_roles)
-        if resolved is None:
-            return None
-        hw, battery_type, battery_cfg = resolved
-
-        print("\n" + "-" * 60)
-        print("Hardware Summary")
-        print("-" * 60)
-        print(f"\nGroup:\n{group}")
-        print(f"\nBattery Type:\n{battery_type}")
-        print(f"\nRelay Matrix:\n{hw['relay_matrix_name'] or '(none assigned)'}")
-        print(f"\nDMM:\n{hw['dmm_name'] or '(none assigned)'}")
-        print(f"\nSMU:\n{hw['smu_name'] or '(none assigned)'}")
-        print(f"\nDAQ:\n{hw['daq_name'] or '(none assigned)'}")
-        print(f"\nPositions:\n1-{dev_cfg.group_size(group)}")
-        print("\n" + "-" * 60)
-        answer = input("Continue? (Y/N): ").strip().upper()
-        if answer == "Y":
-            return group, hw, battery_type, battery_cfg
-        print("\nReturning to Group selection.")
+    return _shared_select_group_with_hardware_summary(
+        required_roles, select_group=_select_battery_group, resolve=_resolve_group_hardware)
 
 
 def _open_storage_guarded(hw_mgr=None):
@@ -4972,25 +4795,8 @@ def _confirm_operation(operation: str, battery_type: str, battery_cfg: dict,
     PSU/measurement action -- callers must not touch hardware until this
     returns True.
     """
-    print("\n" + "-" * 60)
-    print("Operation Summary")
-    print("-" * 60)
-    print(f"\nOperation:\n{operation}")
-    print(f"\nBattery Type (engineering-configured for this group):\n"
-          f"{battery_type}  ({battery_cfg['capacity_ah'] * 1000:.0f} mAh)")
-    print(f"\nGroup:\n{group}")
-    print(f"\nSelected Position:\n{positions_label}")
-    if channel is not None:
-        print(f"\nResolved Relay Channel:\n{channel}  (Relay {relay_address})")
-    print(f"\nRelay Matrix:\n{hw['relay_matrix_name'] or '(none assigned)'}")
-    print(f"\nSMU:\n{hw['smu_name'] or '(none assigned)'}")
-    print(f"\nDMM:\n{hw['dmm_name'] or '(none assigned)'}")
-    print(f"\nDAQ:\n{hw['daq_name'] or '(none assigned)'}")
-    for line in (extra_lines or []):
-        print(line)
-    print("\n" + "-" * 60)
-    answer = input("Press ENTER to continue, or C to cancel: ").strip().upper()
-    return answer != "C"
+    return _shared_confirm_operation(operation, battery_type, battery_cfg, group, positions_label, hw,
+                                      channel=channel, relay_address=relay_address, extra_lines=extra_lines)
 
 
 def _print_presence_precheck_failure(precheck: dict) -> None:
@@ -5058,12 +4864,8 @@ def _print_post_run_summary(storage):
     should not happen in practice -- start_run_summary() is always called
     before any of these sequences run.
     """
-    from test_control.run_summary_report import render_run_summary
-    run = storage.get_run_summary(storage.run_id)
-    if run is None:
-        return
-    print()
-    render_run_summary(run, storage=storage)
+    from test_control.run_summary_report import print_post_run_summary
+    print_post_run_summary(storage)
 
 
 def _run_one_monitor_position(*, group, hw, battery_type, battery_cfg, position, channel,
@@ -5362,20 +5164,12 @@ def _run_monitor_battery_scan():
     """
     print("MONITOR BATTERY SCAN -- relay/DMM/DAQ path validation (no charging)")
 
-    import signal
-    from test_control.hardware_manager import HardwareManager
-    from test_control.monitor_battery_scan_sequence import MonitorBatteryScanSequence
-    from test_control.safety_monitor import SafetyMonitor
-    from utils.cancellation import CancellationToken, install_sigint_handler
-    from utils.errors import HardwareInitError, OperationCancelledError
-
     selection = _select_group_with_hardware_summary()
     if selection is None:
         return
     group, hw, battery_type, battery_cfg = selection
 
     size = dev_cfg.group_size(group)
-    positions_in_group = list(range(1, size + 1))
     print(f"\nScan Scope: Single Group -- Group {group}, all positions 1-{size}")
 
     positions_label = f"1-{size}"
@@ -5385,106 +5179,11 @@ def _run_monitor_battery_scan():
         print("\nCancelled -- no relay activated.")
         return
 
-    relay_cfg = hw["relay_matrix_cfg"]
-    dmm_name, dmm_cfg = hw["dmm_name"], hw["dmm_cfg"]
-    smu_name, smu_cfg = hw["smu_name"], hw["smu_cfg"]
-    daq_name, daq_cfg = hw["daq_name"], hw["daq_cfg"]
-    print("\nSelected Hardware\n")
-    print(f"Relay:\n  {dev_cfg.device_display_name(relay_cfg)}  \n  {relay_cfg.get('ip', '')}\n")
-    print(f"DMM:\n  {dev_cfg.device_display_name(dmm_cfg)}\n  {dmm_cfg.get('resource', '')}\n")
-    print(f"DAQ:\n  {dev_cfg.device_display_name(daq_cfg)}\n  {daq_cfg.get('resource', '')}\n")
-    print("PSU/SMU: connected for safety-shutdown only -- output never enabled.\n")
-
-    # SIGINT handler installed BEFORE hw_mgr.connect_all()/storage init --
-    # see run_proto_test_execution()'s identical comment / docs/
-    # architecture.md's Ctrl+C review. Shutdown logic itself is unchanged;
-    # only when the handler is active changes.
-    token = CancellationToken(owner="test.py:_run_monitor_battery_scan")
-    previous_sigint_handler = install_sigint_handler(token, owner="test.py:_run_monitor_battery_scan")
-    try:
-        hw_mgr = HardwareManager(Settings, relay_cfg=relay_cfg, smu_cfg=smu_cfg, daq_cfg=daq_cfg, dmm_cfg=dmm_cfg)
-        try:
-            hw_mgr.connect_all()
-        except HardwareInitError as e:
-            print(f"[FAIL] Hardware initialization failed: {e}")
-            return
-
-        storage = _open_storage_guarded(hw_mgr)
-        if storage is None:
-            return
-
-        try:
-            # Configuration Snapshot + Hardware Traceability Snapshot -- BEFORE
-            # any relay activation, same requirement as _run_monitor_battery().
-            hardware_snapshot = _hardware_snapshot_fields(
-                smu_name, smu_cfg, dmm_name, dmm_cfg, daq_name, daq_cfg, relay_cfg,
-            )
-            if not _start_run_summary_guarded(
-                storage, test_type="monitor_scan",
-                battery_type=battery_type,
-                battery_voltage_max_v=battery_cfg["voltage_max_v"],
-                battery_voltage_min_v=battery_cfg["voltage_min_v"],
-                battery_charge_current_limit_a=battery_cfg["max_charge_current_a"],
-                battery_discharge_current_limit_a=battery_cfg["max_discharge_current_a"],
-                capacity_ah=battery_cfg["capacity_ah"],
-                group_name=group,
-                **hardware_snapshot,
-            ):
-                return
-            storage.log_event(level="INFO", source="monitor_battery_scan", message="Run started")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message="Operation selected: Monitor Battery Scan")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message=f"Battery selected: {battery_type}")
-            storage.log_event(level="INFO", source="monitor_battery_scan",
-                               message=f"Battery capacity: {battery_cfg['capacity_ah'] * 1000:.0f} mAh")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message=f"Group selected: {group}")
-            storage.log_event(level="INFO", source="monitor_battery_scan",
-                               message=f"Scan scope: Single Group -- Group {group}, positions 1-{size}")
-            storage.log_event(level="INFO", source="monitor_battery_scan",
-                               message="Configuration snapshot recorded")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message="Hardware assignment resolved")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message=f"Relay matrix selected: {hw['relay_matrix_name']}")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message=f"SMU selected: {smu_name}")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message=f"DMM selected: {dmm_name}")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message=f"DAQ selected: {daq_name}")
-            storage.log_event(level="INFO", source="monitor_battery_scan", message="Operator confirmed execution")
-            for message in dev_cfg.hardware_traceability_messages(hardware_snapshot):
-                storage.log_event(level="INFO", source="monitor_battery_scan", message=message)
-
-            print("\nPress Ctrl+C to stop the scan safely.\n")
-
-            safety = SafetyMonitor(Settings)
-            sequence = MonitorBatteryScanSequence(
-                smu=hw_mgr.smu, dmm=hw_mgr.dmm, daq=hw_mgr.daq, relay=hw_mgr.relay, safety=safety,
-                storage=storage, settings=Settings, group_name=group,
-            )
-            try:
-                sequence.run(
-                    battery_type=battery_type, group=group,
-                    positions_in_group=positions_in_group, token=token,
-                )
-                print("\nMonitor Battery Scan complete -- see event log / measurements for results.")
-            except OperationCancelledError:
-                print("\nMonitor Battery Scan stopped by operator -- hardware is in a verified safe state.")
-            except KeyboardInterrupt:
-                print("\nMonitor Battery Scan interrupted by user (Ctrl+C).")
-            except Exception as e:
-                print(f"\n[FAIL] Monitor Battery Scan aborted: {e}")
-
-            _print_post_run_summary(storage)
-
-        finally:
-            try:
-                storage.close()
-            except Exception as e:
-                print(f"[WARNING] Storage close failed: {e}")
-            try:
-                hw_mgr.disconnect_all()
-            except Exception as shutdown_err:
-                print(f"[CRITICAL] Hardware shutdown failed: {shutdown_err}")
-                print("           Hardware may still be energized -- "
-                      "physically disconnect power if this cannot be resolved immediately.")
-    finally:
-        signal.signal(signal.SIGINT, previous_sigint_handler)
+    _shared_run_monitor_battery_scan(
+        group, hw, battery_type, battery_cfg,
+        open_storage=_open_storage_guarded, start_run_summary=_start_run_summary_guarded,
+        snapshot_fields=_hardware_snapshot_fields, print_post_run_summary=_print_post_run_summary,
+    )
 
 
 def _classify_position_exception(exc: Exception) -> str:
@@ -6309,72 +6008,14 @@ def _run_ntc_group_scan():
     """
     print("NTC GROUP SCAN -- temperature/presence check via DAQ (no relay, no PSU)")
 
-    from hardware.daq import DAQ
-    from hardware.temperature import NTCPresence
-
     selection = _select_group_with_hardware_summary(required_roles=("ntc_daq",))
     if selection is None:
         return
     group, hw, battery_type, battery_cfg = selection
 
-    size = dev_cfg.group_size(group)
-
-    ntc_daq_cfg = hw["ntc_daq_cfg"]
-    print(f"\nNTC DAQ:\n  {dev_cfg.device_display_name(ntc_daq_cfg)}\n  {ntc_daq_cfg.get('resource', '')}\n")
-
-    daq = DAQ(ntc_daq_cfg)
-    try:
-        daq.connect()
-    except Exception as e:
-        print(f"[FAIL] DAQ connection failed: {e}")
-        return
-
-    storage = _open_storage_guarded()
-    if storage is None:
-        daq.disconnect()
-        return
-
-    try:
-        if not _start_run_summary_guarded(
-            storage, test_type="ntc_scan",
-            battery_type=battery_type,
-            ntc_daq_name=hw["ntc_daq_name"],
-            ntc_daq_resource=ntc_daq_cfg.get("resource"),
-            ntc_daq_model=ntc_daq_cfg.get("model"),
-            group_name=group,
-        ):
-            return
-        storage.log_event(level="INFO", source="ntc_scan", message="Run started")
-        storage.log_event(level="INFO", source="ntc_scan", message=f"Group selected: {group}")
-        storage.log_event(level="INFO", source="ntc_scan",
-                           message=f"NTC DAQ selected: {hw['ntc_daq_name']}")
-
-        rows = _ntc_group_snapshot(storage, daq, group, size, source="ntc_scan")
-
-        storage.log_event(level="INFO", source="ntc_scan", message="Scan complete")
-        storage.finish_run_summary(stop_reason="COMPLETED", result="PASS")
-
-        print()
-        print("=" * 60)
-        print(f"NTC Group Scan -- Group {group}")
-        print("=" * 60)
-        print(f"{'Position':<10}{'Present':<10}{'Temperature'}")
-        print("-" * 40)
-        for row in rows:
-            if row["presence"] == NTCPresence.PRESENT:
-                present_label = "YES"
-            elif row["presence"] == NTCPresence.ABSENT:
-                present_label = "NO"
-            else:
-                present_label = "FAULT"
-            temp_c = row["temp_c"]
-            temp_label = f"{temp_c:.1f} C" if temp_c is not None else "N/A"
-            print(f"{row['position']:<10}{present_label:<10}{temp_label}")
-        print("=" * 60)
-
-    finally:
-        storage.close()
-        daq.disconnect()
+    _shared_run_ntc_group_scan(group, hw, battery_type, snapshot=_ntc_group_snapshot,
+                               open_storage=_open_storage_guarded,
+                               start_run_summary=_start_run_summary_guarded)
 
 
 def run_main_test():
@@ -6873,39 +6514,13 @@ def _dispatch_menu_choice(label: str, fn):
 
 
 def main():
-    print()
-    print("=" * 60)
-    print(f"  {Settings.PROJECT_NAME}  v{Settings.VERSION}")
-    print("  Test Framework")
-    print("=" * 60)
-
-    # SIGTERM / Ctrl+Break / console close / logoff / shutdown -> cooperative
-    # cancel, then forced hardware safing (utils/termination.py). Ctrl+C keeps
-    # its per-operation handlers.
-    from utils.termination import install_termination_handlers
-    install_termination_handlers()
-
-    print("\n[Pre-flight: Configuration Validation]")
-    _config_results, config_ok = preflight_check()
-
-    if not config_ok:
-        print(_menu_status.style("\n  Configuration has FAIL errors.", _menu_status.FAILED))
-        print("  Fix config/ files before running hardware tests.")
+    # Banner, termination handlers, pre-flight validation and the Startup Safety Sweep live in
+    # test_control/startup_flow.py (shared with the guided main.py flow). This entry point passes
+    # its own preflight_check() so the functions tests patch here remain the patch points.
+    from test_control.startup_flow import run_startup
+    startup = run_startup(preflight_fn=preflight_check)
+    if not startup.ok:
         sys.exit(1)
-
-    print("\n[Pre-flight: Startup Safety Sweep]")
-    from test_control.safety_sweep import SafetyFaultBlocked, run_startup_safety_sweep
-    try:
-        not_swept = run_startup_safety_sweep() or []
-    except SafetyFaultBlocked as e:
-        print(_menu_status.status_line("Startup safety sweep", "FAIL", _menu_status.FAILED))
-        print(_menu_status.style(f"\n  Startup blocked -- {e}", _menu_status.FAILED))
-        sys.exit(1)
-    if not_swept:
-        print(_menu_status.status_line("Startup safety sweep", "PARTIAL", _menu_status.PARTIAL))
-        print(f"    Not available, not swept: {', '.join(not_swept)}")
-    else:
-        print(_menu_status.status_line("Startup safety sweep", "OK", _menu_status.VERIFIED))
 
     while True:
         print()

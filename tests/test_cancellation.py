@@ -16,8 +16,8 @@ import inspect
 import logging
 import unittest
 
-import main as main_module
 import test as test_module  # noqa: F401 -- importing this calls logging.disable(logging.CRITICAL)
+from test_control import group_scans
 from tests._logging_helpers import reenable_logging_for_this_test as _reenable_logging_for_this_test
 from utils.cancellation import CancellationToken, install_sigint_handler, check_cancellation
 from utils.errors import OperationCancelledError
@@ -110,11 +110,14 @@ class SigintInstalledBeforeHardwareInitTests(unittest.TestCase):
     ENTRY_POINTS = [
         ("run_proto_test_execution", test_module.run_proto_test_execution),
         ("_run_monitor_battery", test_module._run_monitor_battery),
-        ("_run_monitor_battery_scan", test_module._run_monitor_battery_scan),
+        # P0 extraction: the scan body (SIGINT setup + connect_all) now lives in the shared core;
+        # test.py::_run_monitor_battery_scan is a prompt-only wrapper that delegates to it.
+        ("group_scans.run_monitor_battery_scan", group_scans.run_monitor_battery_scan),
         ("_run_charge_or_discharge", test_module._run_charge_or_discharge),
         ("relay_matrix_scan", None),   # resolved below if present
         ("relay_ethernet_test", None),  # resolved below if present
-        ("main", main_module.main),
+        # main.py no longer connects hardware itself (guided workflow, test_control/guided_session.py):
+        # every hardware-activating step is one of the entries above, each installing its own handler.
     ]
 
     @staticmethod

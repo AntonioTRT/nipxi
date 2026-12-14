@@ -452,6 +452,24 @@ def _migrate_add_missing_columns(conn: sqlite3.Connection, table: str, columns: 
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {sql_type}")
 
 
+def _readonly_uri(path: str) -> str:
+    """
+    URI for a strictly read-only connection (forensic export). immutable=1 keeps the
+    "export creates no new files" guarantee for a cleanly closed database, but it makes
+    SQLite IGNORE the -wal file: rows committed to the WAL and not yet checkpointed --
+    exactly what a crash or kill leaves behind -- would be silently missing from the export.
+    So when a non-empty -wal sidecar exists, open with plain mode=ro instead (SQLite then
+    reads the WAL; it may create the -shm file, acceptable for a database that was not
+    closed cleanly). A cleanly closed database has no -wal and keeps immutable=1.
+    """
+    wal = path + "-wal"
+    try:
+        has_wal_data = os.path.exists(wal) and os.path.getsize(wal) > 0
+    except OSError:
+        has_wal_data = False
+    return f"file:{path}?mode=ro" + ("" if has_wal_data else "&immutable=1")
+
+
 class DataStorage(StorageBackend):
     """SQLite + CSV storage. Implements StorageBackend."""
 
@@ -1350,7 +1368,7 @@ class DataStorage(StorageBackend):
             # database, opened strictly read-only, never mutated). Preserves
             # the "export creates no new files" guarantee this method has
             # always had.
-            instance._db_index = sqlite3.connect(f"file:{index_path}?mode=ro&immutable=1", uri=True)
+            instance._db_index = sqlite3.connect(_readonly_uri(index_path), uri=True)
         except sqlite3.Error as e:
             return None, f"Could not open index database ({index_path}) read-only: {e}"
 
@@ -1381,7 +1399,7 @@ class DataStorage(StorageBackend):
             return instance, None
 
         try:
-            instance._db = sqlite3.connect(f"file:{telemetry_path}?mode=ro&immutable=1", uri=True)
+            instance._db = sqlite3.connect(_readonly_uri(telemetry_path), uri=True)
         except sqlite3.Error as e:
             instance.telemetry_unavailable_reason = f"could not open telemetry database read-only: {e}"
             return instance, None

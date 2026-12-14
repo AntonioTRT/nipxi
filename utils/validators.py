@@ -3,6 +3,7 @@
 from config import devices as dev_cfg
 from config.settings import Settings
 from config.system_mode import SystemMode, parse_system_mode
+from utils.test_options import resolve_eoc_voltage_source, resolve_ntc_loss_policy
 from utils.errors import (
     ConfigurationError,
     GroupConfigurationError,
@@ -39,6 +40,10 @@ def validate_current(current_a: float, settings: Settings):
 def validate_settings(settings: Settings):
     """Sanity-check the whole settings object at startup. Raises ValidationError on failure."""
     parse_system_mode(settings.SYSTEM_MODE)  # raises ValidationError if not DEVELOPMENT/VALIDATION/PRODUCTION
+    try:
+        resolve_ntc_loss_policy({}, settings)
+    except ValueError as e:
+        raise ValidationError(str(e)) from e
 
     if settings.BATTERY_POSITIONS <= 0:
         raise ValidationError("BATTERY_POSITIONS must be > 0")
@@ -157,6 +162,14 @@ def validate_group_test_config(group: str) -> dict:
             f"BATTERY_GROUPS[{group!r}]."
         )
 
+    # Optional decision-strategy keys (utils/test_options.py) -- unknown values are a
+    # configuration error, never silently replaced by a default.
+    try:
+        resolve_eoc_voltage_source(test_setpoints)
+        resolve_ntc_loss_policy(test_setpoints, Settings)
+    except ValueError as e:
+        raise GroupConfigurationError(f"Group {group!r}: test_setpoints: {e}") from e
+
     # -- Stage 2: Battery Limits Validation ---------------------------------
     # An unknown battery_type (e.g. a typo in BATTERY_GROUPS[group]
     # ["battery_type"]) must never reach a bare BATTERY_CONFIGS[battery_type]
@@ -240,7 +253,7 @@ def validate_group_test_config(group: str) -> dict:
     for key in ("charge_timeout_s", "discharge_timeout_s"):
         if key not in test_setpoints:
             continue
-        if Settings.SYSTEM_MODE == SystemMode.PRODUCTION:
+        if parse_system_mode(Settings.SYSTEM_MODE) == SystemMode.PRODUCTION:
             raise GroupConfigurationError(
                 f"Group {group!r}: test_setpoints[{key!r}] is a validation-only "
                 f"timeout override and must not be present while "

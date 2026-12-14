@@ -1,12 +1,28 @@
 # NIPXI Architecture
 
+## Current reference guide
+
+Sections 1-17 are the original design narrative; sections 18+ are a chronological journal and may contain `SUPERSEDED` notes -- when two sections disagree, the code and the pointers below win.
+
+| Topic | Authoritative (CURRENT) section(s) |
+|---|---|
+| Operator entry point / execution stack | `test.py` -> Sequence stack (Sections 20, 36, 67, 85.1); `main.py` is LEGACY (Sections 50, 54) |
+| Safety / shutdown | Section 85 (layers, `run_guarded()` ordering), 60 (SMU shutdown retry), 74 (shutdown trace), 78 (safest shutdown), 82 (safety fault lifecycle) |
+| Relay safety model | Sections 6a, 24, 43-44 (global settle constant), 85.8 |
+| SMU | Section 36 (set_charge/discharge_mode, output_enable, measure), 37, 68 (post-isolation zeroing), 12.6b (readback verification); Section 29 is SUPERSEDED |
+| DMM / measurement architecture | Section 87 (DMM voltage, SMU current, local sense) |
+| Sense routing | Section 73 (SenseRouter deployment), 72 (design); Section 86 (remote sense prep, DISABLED) |
+| Storage / database | Section 83 (index/telemetry split, rotation, station identity), 79 (schema/event log), 84 (forensic export), 85.6 |
+| Startup safety sweep | Sections 85.1 and 85.8 (`test_control/safety_sweep.py`, runs from `test.py::main()` only) |
+| Concurrency | Sections 46, 62-63 (design). `orchestration/concurrent_supervisor.py` exists but is NOT wired into `test.py`/`main.py` and is unvalidated on hardware |
+
 ## 1. System Overview
 
 ```
                 +--------------------------------------------------+
                 |              Host PC / Control System            |
                 |                                                  |
-                |  main.py  (thin orchestration)                   |
+                |  main.py  (LEGACY workflow, thin orchestration)  |
                 |    +-- validate_settings()                       |
                 |    +-- setup_logging()                           |
                 |    +-- HardwareManager                           |
@@ -32,11 +48,12 @@
                 |   Slot 7:  PXI-4130   AUX_SMU_1                 |
                 |   Slot 8:  PXI-4130   AUX_SMU_2                 |
                 |   Slot 11: PXIe-2569  CHASSIS_RELAY_MATRIX (drv) |
-                |   Slot 15: PXIe-4353  TEMP_MODULE (identity only)|
-                |   Slot 17: PXIe-6368  EXPANSION_DAQ             |
-                |   Slot 18: PXIe-6365  PRECISION_DAQ             |
+                |   Slot 15: PXIe-4353  TEMP_MODULE (disabled)     |
+                |   Slot 17: PXIe-6368  EXPANSION_DAQ (disabled)   |
+                |   Slot 18: PXIe-6365  PRECISION_DAQ (disabled)   |
                 |   GPIB0:   NI-488.2   unconfirmed instrument    |
                 |   See Section 14 for the full inventory table.  |
+                |   15/17/18: not installed (commented out)        |
                 +---+----------------+----------------------------+
                     |                |
           pyserial or TCP        NI-VISA
@@ -45,7 +62,7 @@
        |  Relay Matrix (RelayBase)                |
        |                                          |
        |  Ethernet: NumatoRelayMatrix (Numato 32-ch)  |  <- PRODUCTION
-       |  Serial:   SerialRelay (COM13)           |  <- diagnostic only
+       |  Serial:   none configured (COM13)       |  <- disabled, not installed
        |                                          |
        |  32 channels, interlocked (one at a time)|
        +------------+-----------------------------+
@@ -59,12 +76,14 @@
        +------------------------------------------------------+
 ```
 
+**Operator path vs. legacy path.** The real operator/production entry point is `test.py` (startup safety sweep, reverse-polarity check, `BatteryOperationSequence` stack, traceability) -> `HardwareManager` -> Sequence classes (Sections 20, 36, 67, 85). The `main.py` -> `TestExecutor` tree drawn above is the LEGACY workflow (no startup safety sweep, no polarity verification; see Sections 50 and 54) and is not the recommended operational path. The serial relay (`RELAY_CONFIG`, COM13) is commented out in `config/devices.py`; the Numato Ethernet matrix is the only production relay. Slots 15/17/18 are commented out in `config/devices.py` (not installed, disabled).
+
 ---
 
 ## 2. Module Dependency Map
 
 ```
-main.py  (thin orchestration)
+main.py  (thin orchestration -- LEGACY workflow; operator entry point is test.py)
   +-- config/settings.py
   +-- config/devices.py
   +-- data/logger.py                    setup_logging()
@@ -122,6 +141,8 @@ All exceptions inherit `utils/errors.py::NIPXIError`.
 
 ## 3. Control Flow
 
+> **Scope note:** the flow below describes the LEGACY `main.py` -> `TestExecutor` workflow (it still reads `DAQ.read_all_batteries()`, which is a stub). The production operator path is `test.py` -> startup safety sweep -> `hardware_for_group()` -> `ChargeSequence`/`DischargeSequence`/`MonitorBatterySequence`/`CycleSequence` via `BatteryOperationSequence.run_guarded()`; see Sections 20, 36, 67 and 85.
+
 <!-- NOTE: A visual VI flowchart does not yet exist.
      Create flowcharts/vi_flowchart.md to document the full sequence visually. -->
 
@@ -140,11 +161,11 @@ main.py
   BatteryTestSequence.run(channels)
 ```
 
-Production path: `main.py -> HardwareManager -> RelayFactory -> NumatoRelayMatrix -> Numato Relay`.
+Relay path (both entry points): `HardwareManager -> RelayFactory -> NumatoRelayMatrix -> Numato Relay`. `test.py` is the production/operator entry point; `main.py` is the legacy workflow.
 Validated Numato settings: `MATRIX_NUMATO_201` IP `169.254.1.201`, `MATRIX_NUMATO_202` IP `169.254.1.202`
 (both static, DHCP disabled), port `23`, user/password `admin`/`admin` on both. (`MAIN_MATRIX_ETH`/
 `AUX_MATRIX_ETH_1` are legacy compat aliases for these two, kept for old code that still imports them.)
-Serial COM13 (`RELAY_CONFIG`) is diagnostic-only and is never used by `main.py`.
+The serial relay (`RELAY_CONFIG`, COM13) is diagnostic-only and is currently commented out in `config/devices.py` (not installed); it is never used by `main.py`.
 
 Before `main.py` reaches this point at all, the test framework's own gate
 (`test.py`'s `preflight_check()`) already runs both `validate_settings()` and
@@ -293,12 +314,12 @@ CREATE TABLE measurements (
 
 The relay system uses a factory/strategy pattern. All callers work against `RelayBase`; the factory decides which concrete class to instantiate based on `cfg["type"]`. `config/devices.py` is the single source of truth for device discovery -- relays, SMUs, DMMs, and DAQs are all enumerated the same `name -> config` way, so the test framework and `main.py` never need code changes to pick up a new device.
 
-**Production is the Numato Relay Matrix** (`NUMATO_RELAY_MATRIX_CONFIG` / `NumatoRelayMatrix` -- `EthernetRelay` is kept as a backward-compat alias for the class, and `RELAY_ETH_CONFIG`/`RELAY_ETH_CONFIGS` as aliases for the config dicts). Serial (`RELAY_CONFIG` / `SerialRelay`, COM13) is diagnostic-only.
+**Production is the Numato Relay Matrix** (`NUMATO_RELAY_MATRIX_CONFIG` / `NumatoRelayMatrix` -- `EthernetRelay` is kept as a backward-compat alias for the class, and `RELAY_ETH_CONFIG`/`RELAY_ETH_CONFIGS` as aliases for the config dicts). Serial (`RELAY_CONFIG` / `SerialRelay`, COM13) is diagnostic-only and is currently commented out in `config/devices.py` (not installed; `RELAY_SERIAL_CONFIGS = {}`).
 
 ```
 config/devices.py
   NUMATO_RELAY_MATRIX_CONFIG    (type="ethernet")   <- PRODUCTION
-  RELAY_CONFIG        (type="serial")     <- diagnostic only, COM13
+  RELAY_CONFIG        (type="serial")     <- diagnostic only, COM13 -- COMMENTED OUT (not installed)
        |
        v
 hardware/relay_factory.py
@@ -557,7 +578,7 @@ Step 2: second-level menu, for the ONE device just selected:
 
 Functional Validation is intentionally a separate, later phase from Identity Validation (see Section 8.2a) -- but existing, already-implemented functional tests are kept, not deleted, and reached from their category's Functional Validation option instead of being separate top-level menu items:
 
-- **SMU -> Functional Validation** (`_functional_smu()`): laboratory-only, operator physically present with a handheld DMM on the SMU output. Verifies the SMU can source DC voltage correctly via `hardware/smu.py::SMU.source_dc_voltage_point()` -- COMMAND (configure DC voltage output + enable) -> READBACK (`query_in_compliance()` + the SMU's own voltage measurement) -> VERIFY (not in compliance) -> always disable output again in a `finally` block, regardless of outcome. Sequence: safe state -> 0 V (baseline) -> charge validation voltage -> 0 V (return to baseline) -> output OFF. This sequence is deliberately **positive-voltage only** -- it mirrors how the SMU is actually used in NIPXI (charging: source voltage + source current; discharging: source voltage + **sink** current, never a negative source voltage -- see Section 12.6), not a generic bipolar power-supply validation. This is also deliberately NOT the battery charge/discharge path itself -- no relay, no battery channel, `set_charge_mode()`/`set_discharge_mode()` remain untouched placeholders. See Section 12.6 for the safety-sequence detail and where the validation voltage/current/range values come from (`config/settings.py`'s existing Charge/Battery-limit constants).
+- **SMU -> Functional Validation** (`_functional_smu()`): laboratory-only, operator physically present with a handheld DMM on the SMU output. Verifies the SMU can source DC voltage correctly via `hardware/smu.py::SMU.source_dc_voltage_point()` -- COMMAND (configure DC voltage output + enable) -> READBACK (`query_in_compliance()` + the SMU's own voltage measurement) -> VERIFY (not in compliance) -> always disable output again in a `finally` block, regardless of outcome. Sequence: safe state -> 0 V (baseline) -> charge validation voltage -> 0 V (return to baseline) -> output OFF. This sequence is deliberately **positive-voltage only** -- it mirrors how the SMU is actually used in NIPXI (charging: source voltage + source current; discharging: source voltage + **sink** current, never a negative source voltage -- see Section 12.6), not a generic bipolar power-supply validation. This is also deliberately NOT the battery charge/discharge path itself -- no relay, no battery channel; `set_charge_mode()`/`set_discharge_mode()` are implemented (Section 36) but are not used by this bench check. See Section 12.6 for the safety-sequence detail and where the validation voltage/current/range values come from (`config/settings.py`'s existing Charge/Battery-limit constants).
 - **DMM -> Functional Validation** (`_functional_dmm()`): laboratory-only, operator connects a known external DC source. A real DC voltage measurement (`DMM.measure_dc_voltage()`), verified finite and within the configured range, with the "Measured Voltage" displayed to the operator. Deliberately minimal first implementation: no current measurement, no calibration validation, no accuracy certification, no automated metrology limits -- answers only "can the DMM successfully perform a voltage measurement?".
 - **DAQ -> Functional Validation** (`_functional_daq()`): a real deep channel read via `hardware/daq.py::DAQ.read_channel()`, verified finite and within the configured ADC range. `test.py` itself only calls `daq.read_channel(test_ch)` -- no `nidaqmx` import or `Task()` construction remains in `test.py`; see Section 8 (Hardware Abstraction Pipeline) for the architecture this now completes.
 - **Numato Relay Matrix -> Functional Validation** (`_functional_relay_numato()`): a submenu of `test_relay_numato_matrix()` (relay-1 quick check), `test_relay_matrix_scan()` (full channel scan), `test_relay_ethernet_test()` (native-primitive test), and `test_relay_safety_selftest()` (mandatory-sequence self-test) -- each of these four functions still accepts no arguments for standalone/scripted use, and now also accepts an optional preselected `(name, cfg)` so the submenu can route to them without prompting for the device twice.
@@ -674,14 +695,13 @@ never trust a command send on its own) applied to every other instrument driver.
 | DAQ | Instrument built-in self-test | `self_test_device()` (nidaqmx raises on failure) | No exception raised | `hardware/daq.py::DAQ.identify()` |
 | DAQ | Configure + read one analog channel | The read value | Finite and within the configured `voltage_range_v` (+5% overrange margin) | `hardware/daq.py::DAQ.read_channel()` |
 
-**What is deliberately NOT verified yet, and why:** SMU sourcing (`set_charge_mode`,
-`output_enable`, `measure`) is still a placeholder (`docs/TODO.md`). Testing "source a
-current and measure it back" around a stub that returns a fixed value would be a FAKE
-PASS -- exactly what this philosophy exists to prevent. Self-test is the strongest
-verification available for the SMU until real sourcing is implemented; it is real
-(a genuine hardware health check, not a bare string query) but it does not exercise
-sourcing/measurement, and the driver's docstrings say so explicitly rather than
-implying more coverage than actually exists.
+**What `identify()` deliberately does NOT verify, and why:** its self-test is a
+genuine hardware health check (not a bare string query) but does not exercise
+sourcing/measurement. SMU sourcing (`set_charge_mode`, `set_discharge_mode`,
+`output_enable`, `measure`) was a placeholder when this section was written;
+it is now implemented in `hardware/smu.py` (Section 36) with its own
+COMMAND -> READBACK -> VERIFY steps, exercised by the Charge/Discharge
+sequences and SMU Functional Validation rather than by `identify()`.
 
 **Consequence for Hardware Discovery (Section 8.2):** because `identify()` itself now
 performs a real self-test for SMU/DMM (and already did for DAQ), Hardware Discovery's
@@ -841,7 +861,7 @@ The DAQ is currently used only for measurements and does **not** get equivalent
 shutdown/fail-safe behavior in this pass -- DAQ handling is intentionally left
 unchanged. Future DAQ safety behavior (if any) should be reviewed once the final DAQ
 architecture (multi-channel measurement ownership, calibration, etc.) is established,
-not retrofitted onto the current placeholder driver.
+not retrofitted onto the current DAQ driver (`read_all_batteries()`/`verify_zero_current()` remain stubs).
 
 ### 12.6 SMU Functional Validation sourcing (bench-only, not battery charge/discharge)
 
@@ -869,9 +889,9 @@ exercises only the polarity the real charge path will actually use.
 voltage_range_v)` is the first real PMU sourcing capability implemented in this
 codebase -- but it is deliberately scoped to laboratory Functional Validation
 (`test.py::_functional_smu()`, Section 8.2b), not the battery charge/discharge
-path (`set_charge_mode()`/`set_discharge_mode()`/`output_enable()` remain
-untouched placeholders, Section 12.1's PMU failure handling and this section's
-principles apply identically to both). The method itself is polarity-agnostic
+path (`set_charge_mode()`/`set_discharge_mode()`/`output_enable()` are
+implemented separately -- Section 36; Section 12.1's PMU failure handling and
+this section's principles apply identically to both). The method itself is polarity-agnostic
 (it sources whatever `voltage_v` it is given) -- the positive-only constraint is
 enforced by the caller (`test.py::_functional_smu()`), not by the driver.
 
@@ -918,10 +938,10 @@ verified programmatically; "did the physical output settle to exactly
 4.200 V" is not, and never should be equality-checked (a real battery load
 makes the two diverge by design -- see 12.6b).
 
-**Not yet covered:** discharge's current-sink behavior has no Functional
-Validation of its own yet -- this is future work (see `docs/TODO.md`), not part
-of this bench voltage-sourcing check, and no current-sink capability exists in
-`hardware/smu.py` today (`set_discharge_mode()` remains a placeholder).
+**Not covered by this bench voltage-sourcing check:** discharge's current-sink
+behavior. `set_discharge_mode()` is implemented in `hardware/smu.py` (a
+current sink at positive voltage, Section 36); its no-load validation is recorded
+in Section 36, not here.
 
 ### 12.6b SMU configuration verification (`_verify_config_readback`)
 
@@ -956,23 +976,24 @@ match, no tolerance. This is separate from, and must never be confused
 with, the physical-measurement tolerance discussed above (12.6), which
 does not exist by design.
 
-**Future contract for real battery charge/discharge sourcing** (once
-`set_charge_mode()`/`set_discharge_mode()`/`output_enable()`/`measure()`
-graduate from placeholders -- see `docs/TODO.md`): they must follow the
-exact same pattern established here --
+**Contract for real battery charge/discharge sourcing** (`set_charge_mode()`/
+`set_discharge_mode()`/`output_enable()`/`measure()` are now implemented in
+`hardware/smu.py`, Section 36; this is the pattern they follow) --
 
-- `output_enable()`/mode-setting methods must read back and verify their
-  own commanded attributes via `_verify_config_readback()`, exactly like
-  `source_dc_voltage_point()` does today, raising `SMUStateVerificationError`
-  on mismatch.
+- Mode-setting methods read back and verify their own commanded attributes
+  via `_verify_config_readback()` (through `_configure_current_source()`),
+  exactly like `source_dc_voltage_point()`, raising `SMUStateVerificationError`
+  on mismatch; `output_enable()` verifies via `query_output_state()` and raises
+  `SMUError` if output is not confirmed ON.
 - `measure()` must return real `session.measure(VOLTAGE)`/`session.measure(CURRENT)`
   values (plus `output_enabled`/`query_in_compliance()` state) -- never
   cached Python values, matching `DMM.measure_dc_voltage()`/
   `DAQ.read_channel()`'s existing real-readback pattern.
 - **Limit enforcement stays entirely in `test_control/safety_monitor.py::check()`**,
-  fed by these real measured values exactly as `charge_cycle.py`/
-  `discharge_cycle.py` already do today (currently via `DAQ.read_all_batteries()`,
-  itself still a stub) -- `hardware/smu.py` must NOT duplicate any
+  fed by real measured values (the legacy `charge_cycle.py`/`discharge_cycle.py`
+  read `DAQ.read_all_batteries()`, itself still a stub; `ChargeSequence`/
+  `DischargeSequence` use the DMM voltage + `SMU.measure()` current, Section 87)
+  -- `hardware/smu.py` must NOT duplicate any
   `BAT_VOLTAGE_MAX`/`CHARGE_CURRENT_A`/`DISCHARGE_CURRENT_A` limit logic;
   its responsibility ends at configure/verify-configure/measure/safe-state.
 - **Never assert measured voltage/current equals the commanded setpoint.**
@@ -1028,7 +1049,7 @@ separate, faster, operator-typed-`ABORT` mechanism) was designed but explicitly
 | `CancellationToken` | `utils/cancellation.py` | Single-severity flag, safe to set from any thread. `request_cancel(reason)` (idempotent), `.requested`/`.reason`, `.check()` (raises if requested). Live tokens are tracked in a WeakSet so `cancel_all_tokens(reason)` can cancel every running operation. |
 | `check_cancellation(token)` | `utils/cancellation.py` | No-op if `token is None`; otherwise `token.check()`. Every checkpoint call site uses this, not `token.check()` directly, so callers that omit a token need no special-casing. |
 | `OperationCancelledError` | `utils/errors.py` | `NIPXIError` subclass raised at a checkpoint. Not a fault -- a deliberate, expected operator action. |
-| `StopReason` | `utils/stop_reason.py` | `COMPLETED` / `FAILED` / `SAFETY_VIOLATION` / `TIMEOUT` (defined, not yet wired end-to-end) / `CANCELLED`. |
+| `StopReason` | `utils/stop_reason.py` | `COMPLETED` / `FAILED` / `SAFETY_VIOLATION` / `TIMEOUT` (wired in the Sequence stack: `BatteryOperationSequence.run_guarded()` catches `NIPXITimeoutError` -> `StopReason.TIMEOUT`, `result="TIMEOUT"`) / `CANCELLED`. |
 
 Cancellation is cooperative and checkpoint-based. `request_cancel()` has two producers: the per-operation SIGINT handler (`install_sigint_handler`, installed per cancellable operation in `main.py`/`test.py`; the first Ctrl+C cancels, later presses are ignored) and `utils/termination.py` via `cancel_all_tokens()` (SIGTERM, SIGHUP, Ctrl+Break, console close, logoff, system shutdown). Besides the main thread there are three other threads: the loop watchdog (`utils/watchdog.py`), a termination thread spawned by SIGTERM/SIGHUP, and the Windows console-control-handler thread. There are no stdin listeners and no keyboard polling. See Sections 85.3 and 85.7.
 
@@ -1115,10 +1136,12 @@ StopReason
   |                      unanticipated exception
   |-- SAFETY_VIOLATION  SafetyViolationError (SafetyMonitor detected a
   |                      limit breach -- correct system behavior, not a bug)
-  |-- TIMEOUT           defined, NOT yet wired end-to-end -- charge/discharge
-  |                      still return False on timeout but
-  |                      BatteryTestSequence.run() discards that value
-  |                      (pre-existing gap, unrelated to this feature)
+  |-- TIMEOUT           wired in the Sequence stack -- ChargeSequence/
+  |                      DischargeSequence raise NIPXITimeoutError, which
+  |                      BatteryOperationSequence.run_guarded() classifies
+  |                      as StopReason.TIMEOUT (result="TIMEOUT"). The LEGACY
+  |                      ChargeCycle/DischargeCycle path still returns False
+  |                      and BatteryTestSequence.run() discards that value
   \-- CANCELLED         OperationCancelledError (operator action, never
                          reported as FAILED)
 ```
@@ -1231,9 +1254,9 @@ authoritative, detailed references.
 | 7 | PXI-4130 | `AUX_SMU_1` | smu | nidcpower | Present, individually testable, not assigned to a channel |
 | 8 | PXI-4130 | `AUX_SMU_2` | smu | nidcpower | Present, individually testable, not assigned to a channel |
 | 11 | PXIe-2569 | `CHASSIS_RELAY_MATRIX` | switch | niswitch | Driver implemented (`relay_niswitch.py`), enabled, **not assigned to any group, never run on the real card** -- see 14.4 |
-| 15 | PXIe-4353 + TB-4353/0 | `TEMP_MODULE` | temperature | nidaqmx | Present, identity/presence check only -- see 14.5 |
-| 17 | PXIe-6368 | `EXPANSION_DAQ` | daq | nidaqmx | Present, individually testable, not wired into `HardwareManager` |
-| 18 | PXIe-6365 | `PRECISION_DAQ` | daq | nidaqmx | Present, individually testable, not wired into `HardwareManager` |
+| 15 | PXIe-4353 + TB-4353/0 | `TEMP_MODULE` | temperature | nidaqmx | **Not installed / disabled** (entry commented out in `config/devices.py`) -- see 14.5 |
+| 17 | PXIe-6368 | `EXPANSION_DAQ` | daq | nidaqmx | **Not installed / disabled** (entry commented out in `config/devices.py`) |
+| 18 | PXIe-6365 | `PRECISION_DAQ` | daq | nidaqmx | **Not installed / disabled** (entry commented out in `config/devices.py`) |
 | GPIB0 | unconfirmed | `UNCONFIRMED_GPIB_INSTRUMENT` | -- | NI-488.2 | Interface detected, no instrument model confirmed -- see 14.6 |
 
 Every entry also carries a `role` (one-line intended purpose) and
@@ -1261,7 +1284,9 @@ DMM_CONFIGS     = {cfg["nickname"]: {...} for cfg in _slots_by_category("dmm").v
 DMM_CONFIG      = DMM_CONFIGS["MAIN_DMM"]
 ```
 
-`HardwareManager` still only ever connects ONE SMU (`next(iter(SMU_ASSIGNMENTS.values()))`, which resolves to `PRIMARY_SMU` because `PXI_SLOTS` lists slot 5 before slots 6/7/8) and ONE DAQ (`DAQ_CONFIG`) for the active battery test sequence -- multi-device channel assignment (actually driving `HIGH_POWER_SMU`/`AUX_SMU_1`/`AUX_SMU_2`/`EXPANSION_DAQ`/`PRECISION_DAQ` for real charge/discharge) is a future scaling task, not implemented by this refactor.
+`HardwareManager` still only ever connects ONE SMU (`next(iter(SMU_ASSIGNMENTS.values()))`, which resolves to `PRIMARY_SMU` because `PXI_SLOTS` lists slot 5 before slots 6/7/8; the `test.py` Sequence workflows instead pass the group's own SMU from `hardware_for_group()`, e.g. B1 -> `AUX_SMU_1`) and ONE DAQ (`DAQ_CONFIG`) for the active battery test sequence -- multi-device channel assignment (actually driving `HIGH_POWER_SMU`/`AUX_SMU_1`/`AUX_SMU_2`/`EXPANSION_DAQ`/`PRECISION_DAQ` for real charge/discharge) is a future scaling task, not implemented by this refactor.
+
+Note: the slot 15/17/18 entries are commented out in `config/devices.py` (hardware not installed), so `EXPANSION_DAQ`/`PRECISION_DAQ`/`TEMP_MODULE` do not appear in any derived dict today; the 14.1 rows and the 14.2/14.5 text describe them as the intended roles if the entries are re-enabled.
 
 `GPIB_INSTRUMENTS` is a separate dict (not derived from `PXI_SLOTS`, since GPIB0 is not a chassis slot) documenting the detected NI-488.2 interface.
 
@@ -1277,7 +1302,7 @@ Nicknames reflect intended system role, not just the model number (`PRIMARY_SMU`
 
 ### 14.5 Temperature module
 
-`PXIe-4353` (slot 15, + terminal block `TB-4353` connector 0) is an NI-DAQmx-family universal thermocouple/RTD input module. Not present in the original VI plan -- a new finding from the real rack inventory, and the most likely real hardware source for the per-channel temperature reading (`t_c`) that `charge_cycle.py`/`discharge_cycle.py` currently stub as `None`. `test.py::test_temperature_module()` / `_identify_temperature()` deliberately reuse `hardware.daq.DAQ` for connect/identify (NI-4353 enumerates and self-tests the same way any other NI-DAQmx device does) -- no thermocouple/RTD channel is configured or read anywhere; that would need a new driver and is explicitly not implemented.
+`PXIe-4353` (slot 15, + terminal block `TB-4353` connector 0; **not installed -- the `PXI_SLOTS[15]` entry is commented out in `config/devices.py`**) is an NI-DAQmx-family universal thermocouple/RTD input module. Not present in the original VI plan -- a new finding from the real rack inventory, and the most likely real hardware source for the per-channel temperature reading (`t_c`) that `charge_cycle.py`/`discharge_cycle.py` currently stub as `None`. `test.py::test_temperature_module()` / `_identify_temperature()` deliberately reuse `hardware.daq.DAQ` for connect/identify (NI-4353 enumerates and self-tests the same way any other NI-DAQmx device does) -- no thermocouple/RTD channel is configured or read anywhere; that would need a new driver and is explicitly not implemented.
 
 ### 14.6 GPIB
 
@@ -1305,12 +1330,12 @@ The canonical vocabulary for why a run (or a single channel within one) stopped 
 | `COMPLETED` | Ran to natural completion | Normal exit, no exception |
 | `FAILED` | Stopped due to an unexpected error | `RelayError`, `HardwareInitError`, or any other unanticipated exception |
 | `SAFETY_VIOLATION` | Stopped because `SafetyMonitor` detected a limit breach | `SafetyViolationError` -- correct, intentional safety behavior, not a defect |
-| `TIMEOUT` | A charge/discharge cycle hit its configured deadline | Defined in `StopReason`, **not yet wired end-to-end** -- `ChargeCycle`/`DischargeCycle` already return `False` on timeout, but `BatteryTestSequence.run()` still discards that value (pre-existing gap, see Section 13.4) |
+| `TIMEOUT` | A charge/discharge run hit its configured deadline | **Wired** in the Sequence stack: `NIPXITimeoutError` is caught in `BatteryOperationSequence.run_guarded()` (`test_control/battery_operation_sequence.py`) and recorded as `StopReason.TIMEOUT` / `result="TIMEOUT"`. Not wired in the LEGACY `main.py` path -- `ChargeCycle`/`DischargeCycle` return `False` on timeout and `BatteryTestSequence.run()` discards that value (see Section 13.4) |
 | `CANCELLED` | Operator requested a graceful stop (Ctrl+C) | `OperationCancelledError` -- never reported as `FAILED` |
 
 `TestRunResult.stop_reason` is set exactly once per run, in `TestExecutor.run()`'s exception handling (Section 13.2's flow diagram shows the `CANCELLED` path end-to-end). `TestRunResult.summary()` prints `stop_reason` directly whenever it is not `COMPLETED`, so a log line reads `status=CANCELLED` or `status=SAFETY_VIOLATION`, never a generic `ABORTED` that would conflate the two.
 
-**Known limitation:** `stop_reason` does not yet reach the persisted database or generated report -- `ResultManager`/`ReportGenerator` operate purely off per-sample DB records today, not the in-memory `TestRunResult` (see Section 13.4 and Section 17).
+**Known limitation (LEGACY `TestExecutor` path only):** `stop_reason` does not reach the persisted database or generated report there -- `ResultManager`/`ReportGenerator` operate purely off per-sample DB records, not the in-memory `TestRunResult` (see Section 13.4 and Section 17). The Sequence stack persists `stop_reason`/`result` in `run_summary` (`data/storage.py`).
 
 ## 17. Known Risks
 
@@ -1328,7 +1353,7 @@ Consolidated from the cancellation-architecture review (Section 13.7) and the st
 
 **Electrical verification limitations:**
 - PMU output verification (`verify_output_disabled()`) trusts the NI-DCPower driver's *self-reported* `session.output_enabled` state -- not an independent electrical measurement, unlike the relay's genuinely separate readback command (`relay readall`, a different query over the same Telnet channel but a distinct command/response, not just a cached property read).
-- No PMU safety logic has been exercised against real current flow -- `output_enable()`/`set_charge_mode()` are still stubs, so `emergency_output_off()` has only ever been verified turning off a session that was never actually sourcing anything.
+- `output_enable()`/`set_charge_mode()`/`set_discharge_mode()`/`measure()` are implemented (Section 36; this bullet originally called them stubs). Remaining risk: PMU safety logic and `emergency_output_off()` under real current flow are characterized only by the bench runs recorded in Sections 70/74/78, not independently at the electrical level (see the previous bullet).
 - Terminal close, logoff, system shutdown, Ctrl+Break and SIGTERM are handled by `utils/termination.py` (Section 85.7; verified with fake hardware only, never with real console events). **Not covered:** Task-Manager kill (`SIGKILL`), BSOD, PC power loss and native driver crashes -- inherent to a userspace application.
 
 **Cancellation-specific risks** (see Section 13.7 for full detail, repeated here for a single consolidated risk list): the `HardwareManager.connect_all()` SIGINT/teardown gap, `test_relay_safety_selftest()`'s missing cancellation checkpoint, the harmless-but-real duplicate `emergency_output_off()` call on a mid-cycle cancellation, and the unchunked `STABILIZATION_S` sleep's ~6s worst-case cancellation latency.
@@ -1390,6 +1415,8 @@ What changed, all storage/UI-layer only:
 
 **Confirmed vs. assumed values:** only `nominal_voltage_v` (3.7 V) and `capacity_ah` (`HUB` = 1.05 Ah/1050 mAh, `SB` = 0.16 Ah/160 mAh) come from the actual battery spec. `chemistry`, `form_factor`, `voltage_max_v`, `voltage_min_v`, `max_charge_current_a`, `max_discharge_current_a`, and `max_temp_c` are all assumptions -- a standard Li-ion voltage window and 0.5C/1C charge/discharge ratios applied to the confirmed capacity, not measured or specified values -- and remain marked `# unconfirmed placeholder`/`# unconfirmed` inline in `config/devices.py` until validated against a real datasheet. These assumed values must not be silently treated as production limits; `Settings.BAT_*` in `config/settings.py` remains the actually-enforced safety ceiling in the meantime (see "Operational Limit Resolution" below).
 
+> **SUPERSEDED for `HUB` (see Section 75):** `HUB` is now datasheet-confirmed in `config/devices.py` (`capacity_ah` 3.05, `max_charge_current_a` 2.0, `max_discharge_current_a` 2.0, `voltage_min_v` 2.75). The 1050 mAh / 3.7 V / 0.5C-1C text above describes the original placeholder state.
+
 **Battery type selection is explicit and operator-controlled, never inferred.** `BATTERY_CHANNELS` is physical wiring information only (`id`, `relay_address`, `daq_voltage_ch`, `daq_current_ch`, `daq_ntc_ch`, `fuse_rating_a`, `enabled`) -- it has no `battery_type` field and never did after this change. The operator picks a battery type from a menu (`test.py::_select_battery_type()`) independently of which position is wired up; nothing in this codebase infers "which battery" from "which channel."
 
 **Battery Groups are a relay routing architecture, not a purely logical grouping.** `config/devices.py::BATTERY_GROUPS` maps each group of `Settings.GROUP_SIZE` (8) battery positions to one physical relay matrix:
@@ -1413,7 +1440,7 @@ Two helpers resolve between a group-relative position and the global position nu
 
 **Objective:** the first real mode of the new battery-centric Run Main Test menu -- read-only battery monitoring, **no charging, no discharging**. Reuses the same Milestone II infrastructure Proto Test Execution already validated (`measurements`/`run_summary`/`event_log`/`station_state`, `ExecutionFrame`/`render_execution_frame()`) rather than any new storage design.
 
-**Run Main Test is now a submenu**, not a single legacy action: `1. Monitor Battery` / `2. Charge Battery` / `3. Discharge Battery` / `4. Cycle Battery`. Only Monitor Battery is implemented; the other three print "not yet implemented" and take no action. The previous `run_main_test()` body (`TestExecutor`/`ResultManager`, the same path `main.py` uses) was retired from this menu entry -- `main.py`'s own production path is untouched.
+**Run Main Test is now a submenu**, not a single legacy action: `1. Monitor Battery` / `2. Charge Battery` / `3. Discharge Battery` / `4. Cycle Battery`. **SUPERSEDED:** at the time of this section only Monitor Battery was implemented; Charge Battery and Discharge Battery (Section 36) and Cycle Battery (Section 67) are now implemented in `test.py::run_main_test()`. The previous `run_main_test()` body (`TestExecutor`/`ResultManager`, the same path `main.py` uses) was retired from this menu entry -- `main.py`'s legacy workflow is untouched.
 
 **Workflow (`test.py::_run_monitor_battery()`):** Select Battery Type (`_select_battery_type()`) -> Select Battery Group (`_select_battery_group()`, only enabled groups selectable) -> Select Battery Position (`_select_battery_position()`, relative to the chosen group) -> Confirmation Screen (`_confirm_monitor_battery()`) -> Configuration Snapshot Logged -> Relay Close -> Start Monitoring.
 
@@ -1459,7 +1486,7 @@ Only after all seven are written does `MonitorBatterySequence` get constructed a
 
 **SMU involvement:** although Monitor Battery never sources or sinks current, `MonitorBatterySequence` still takes an `smu` reference and still calls `safety.emergency_stop()`/`safety.safe_cancel_shutdown()` (both require an SMU argument) on every exit path -- a cheap, idempotent no-op in this mode, kept so every mode shares one safety-shutdown entry point rather than a Monitor-specific relay-only shutdown path.
 
-**Not yet done / explicitly out of scope for this milestone:** Charge Battery, Discharge Battery, Cycle Battery (menu placeholders only); NTC temperature reads (still `None`, same pre-existing gap as the charge/discharge cycle modules); migrating Monitor Battery from the temporary DMM source to the final per-position DAQ architecture (see 20a above); any battery-limit enforcement logic in `MonitorBatterySequence` itself (`SafetyMonitor` remains the sole owner of limit/abort decisions, unchanged from every other sequence).
+**Not yet done / explicitly out of scope for this milestone (historical -- Charge/Discharge/Cycle Battery were implemented later, Sections 36/67; NTC reads in Sections 51/58):** Charge Battery, Discharge Battery, Cycle Battery (menu placeholders only); NTC temperature reads (still `None`, same pre-existing gap as the charge/discharge cycle modules); migrating Monitor Battery from the temporary DMM source to the final per-position DAQ architecture (see 20a above); any battery-limit enforcement logic in `MonitorBatterySequence` itself (`SafetyMonitor` remains the sole owner of limit/abort decisions, unchanged from every other sequence).
 
 ## 21. Relay Functional Validation -- Group-Scoped Matrix Scan
 
@@ -1540,7 +1567,7 @@ Monitor Battery Scan, ChargeSequence, DischargeSequence,
 
 **Future multi-group/multi-instrument alignment:** `relay_matrix_name`/`relay_matrix_resource` already vary per run based on whichever `relay_cfg` was actually connected -- when Group B/`MATRIX_NUMATO_202` (or a second SMU/DAQ for a future group) comes online, no schema change is needed; only the caller's cfg-resolution logic (already group-aware via `BATTERY_GROUPS`) needs to pass the correct `relay_cfg`/`smu_cfg`/`daq_cfg` into `HardwareManager`/`_hardware_snapshot_fields()`, which already exist as the single point of resolution.
 
-**Not yet done / explicitly out of scope:** `TEMP_MODULE` identity (no driver wired in yet -- nothing to capture); Charge/Discharge/Cycle Battery hardware traceability (menu placeholders only, not implemented); a queryable multi-instrument-per-run model (not needed today, since exactly one of each role is ever connected per run).
+**Not yet done / explicitly out of scope:** `TEMP_MODULE` identity (no driver wired in yet -- nothing to capture); Charge/Discharge/Cycle Battery hardware traceability (menu placeholders at that time; since implemented, Sections 36/67); a queryable multi-instrument-per-run model (not needed today, since exactly one of each role is ever connected per run).
 
 ## 23. Menu Restructuring Review (post `docs/EXECUTION_TREE_REVIEW.md` annotations)
 
@@ -1641,7 +1668,7 @@ Options 1-5 are new: read-only inspection of the **real** project database (`Set
 
 1. Proto Test Execution screen (demo data)
 2. Monitor Battery screen (demo data)
-3. Charge/Discharge/Cycle Battery screens -- reported as "not yet implemented" (no real workflow exists to preview)
+3. Charge/Discharge/Cycle Battery screens -- reported as "not yet implemented" when this section was written (Charge and Discharge demo screens were added later, Section 41; the Cycle demo screen and a Historical Results viewer remain not implemented in `test.py::test_ui_preview()`)
 4. Historical Results Viewer style screens -- reported as "not yet implemented" (no Historical Results Viewer has been built yet; faking one would misrepresent a feature that doesn't exist)
 
 No `HardwareManager`, no `DataStorage`, no relay, no SMU/DMM/DAQ import anywhere in this code path -- verified by inspection and by the mocked smoke test that ran every MENU entry with `input()` returning `"0"`/a chosen index.
@@ -1716,7 +1743,7 @@ Verify Output OFF -> Configure PSU -> Enable Output -> Query PSU State -> Verify
 Disable Output -> Query PSU State -> Verify Output OFF
 ```
 
-**What already existed (`hardware/smu.py::SMU`, before this change):** `output_disable()` (COMMAND), `verify_output_disabled()` (READBACK+VERIFY, fail-safe: treats "disconnected" as safe/True and a failed query as unsafe/False), and `emergency_output_off(reason)` (the existing public, non-raising Disable -> Query -> Verify shutdown reflex -- already implements the shutdown-side pattern above exactly, unchanged by this work). `source_dc_voltage_point()` (the one real, implemented output-enabling method in the codebase today -- `output_enable()`/`set_charge_mode()`/`set_discharge_mode()` remain TODO placeholders, see `docs/TODO.md`) already did Configure -> Enable -> Query+Verify ON (via `_verify_config_readback("output_enabled", True, readback_output_enabled)`) and Disable -> Query -> Verify OFF in its `finally` teardown -- but, like the relay driver before Section 24's fix, it went straight to configuring/enabling on every call with no pre-check that the PSU was actually starting from a verified-off baseline.
+**What already existed (`hardware/smu.py::SMU`, before this change):** `output_disable()` (COMMAND), `verify_output_disabled()` (READBACK+VERIFY, fail-safe: treats "disconnected" as safe/True and a failed query as unsafe/False), and `emergency_output_off(reason)` (the existing public, non-raising Disable -> Query -> Verify shutdown reflex -- already implements the shutdown-side pattern above exactly, unchanged by this work). `source_dc_voltage_point()` (the only output-enabling method at the time of this section -- `output_enable()`/`set_charge_mode()`/`set_discharge_mode()` were TODO placeholders then and were implemented later, Section 36) already did Configure -> Enable -> Query+Verify ON (via `_verify_config_readback("output_enabled", True, readback_output_enabled)`) and Disable -> Query -> Verify OFF in its `finally` teardown -- but, like the relay driver before Section 24's fix, it went straight to configuring/enabling on every call with no pre-check that the PSU was actually starting from a verified-off baseline.
 
 **New (mirroring Section 24's relay methods exactly):**
 
@@ -1727,7 +1754,7 @@ Disable Output -> Query PSU State -> Verify Output OFF
 
 **Verified (mocked NI-DCPower session, no real hardware):** a `source_dc_voltage_point()` call against a session already reporting `output_enabled=True` triggers the pre-check WARNING ("PSU output NOT off before this operation"), forces off + verifies, then proceeds through configure -> enable -> verify-ON exactly as before, with `self.last_known_output_state` correctly tracking `True` (already-on, detected) then `True` again (re-enabled, confirmed) across the call. A second run starting from a genuinely-off session confirms the normal (no pre-existing fault) path and the `finally` teardown still leave the session `output_enabled == False` afterward, unchanged from before this work.
 
-**Compliance status:** the one real PSU-output-enabling path in the codebase (`source_dc_voltage_point()`, and therefore SMU Functional Validation and Proto Test Execution) now implements the full agreed pattern. `output_enable()`/`set_charge_mode()`/`set_discharge_mode()` remain unimplemented placeholders (see `docs/TODO.md`) -- when Charge/Discharge Battery are built on top of them, they should call `force_output_off_and_verify()` first (mirroring `source_dc_voltage_point()`) rather than reinventing the pre-check, so this pattern extends to them automatically once written that way.
+**Compliance status:** the one real PSU-output-enabling path in the codebase (`source_dc_voltage_point()`, and therefore SMU Functional Validation and Proto Test Execution) now implements the full agreed pattern. `output_enable()`/`set_charge_mode()`/`set_discharge_mode()` are now implemented (Section 36): `_configure_current_source()` (shared by charge/discharge mode) calls `force_output_off_and_verify()` first, mirroring `source_dc_voltage_point()`, so this pattern extends to them.
 
 ## 26. PSU/Relay Cross-Validation (Future)
 
@@ -1809,23 +1836,17 @@ A related, smaller gap: `ChargeCycle`/`DischargeCycle`'s per-sample `time.sleep(
 
 ## 29. SMU Implementation Status -- Re-Verified From Source
 
-**Purpose of this section:** a prior architecture review's conclusions about `hardware/smu.py` were re-verified directly against the current source (not assumed from that review) before any further Charge/Discharge work began. The findings are unchanged -- this section exists so the next reader doesn't have to re-derive them, and so this document stops referring to SMU sourcing capability in the abstract ("still a TODO") without a concrete, current method-by-method status.
+> **SUPERSEDED by Section 36 (current implementation).** This section originally recorded that `set_charge_mode()`, `set_discharge_mode()`, `output_enable()` and `measure()` in `hardware/smu.py` were stubs. They are now real `nidcpower` implementations; the stub descriptions were removed. Current status, verified against `hardware/smu.py`:
 
-| Method | Status (verified against current source) | Real hardware validated? |
-|---|---|---|
-| `set_charge_mode(current_a, voltage_limit_v)` | **Stub.** Logs args at DEBUG; body is `# TODO: configure nidcpower for CC-CV source`. No `nidcpower` calls. | No -- nothing to validate. |
-| `set_discharge_mode(current_a, voltage_limit_v)` | **Stub.** Logs args at DEBUG; body is `# TODO: configure nidcpower for current sink`. No `nidcpower` calls. | No. |
-| `output_enable()` | **Stub.** Body is `# TODO: self._session.initiate()` plus a log line -- does not actually enable anything on the session. | No. |
-| `output_disable()` | **Fully implemented, real.** `self._session.output_enabled = False`, raises `SMUError` on failure. Load-bearing -- every safety shutdown path depends on this being real. | Yes -- exercised on every real rack run to date via every `finally`/`emergency_output_off()` call. |
-| `measure()` | **Stub.** Body is `# TODO: return self._session.measure(...)`; unconditionally returns `{"voltage_v": 0.0, "current_a": 0.0}` regardless of session state. | No. |
+| Method | Status (current source) |
+|---|---|
+| `set_charge_mode(current_a, voltage_limit_v)` | Implemented via `_configure_current_source()` -- forced-off baseline, DC_CURRENT config, `commit()`, `_verify_config_readback()` |
+| `set_discharge_mode(current_a, voltage_limit_v)` | Implemented via the same path with the current negated (a current SINK at positive voltage) |
+| `output_enable()` | Implemented -- `commit()` + `initiate()`, verified ON via `query_output_state()`, raises `SMUError` otherwise |
+| `output_disable()` | Implemented (aborts the session, `output_enabled = False`); every shutdown path depends on it |
+| `measure()` | Implemented -- `session.measure(VOLTAGE/CURRENT)`, finite check, returns `{"voltage_v", "current_a"}` |
 
-**What this means concretely:** the SMU driver can safely turn output OFF and verify it (real, proven, exercised on hardware), but cannot yet turn output ON in a battery charge/discharge sense, configure CC-CV/CC-sink mode, or return a real measurement. The one real *sourcing* capability in the codebase, `source_dc_voltage_point()` (Section 12.6/25), is a separate, narrow, bench-only DC voltage point -- it does not call, and is not built from, `set_charge_mode()`/`set_discharge_mode()`/`output_enable()`/`measure()`.
-
-**Missing functionality:** real NI-DCPower configuration for CC-CV (charge) and CC-sink (discharge) modes; a real `session.initiate()` to actually start sourcing/sinking; a real `session.measure()` call for live V/I telemetry; the COMMAND->READBACK->VERIFY discipline already proven in `source_dc_voltage_point()` has not yet been applied to these four methods -- that is new work, not a copy-paste of the existing pattern.
-
-**Risks:** current-sink configuration for discharge is unvalidated territory -- nothing in this codebase has ever configured an NI-DCPower session as a positive-voltage current sink; this is a materially different mode from the voltage-source path `source_dc_voltage_point()` already exercises. `output_enable()` doing nothing today means any caller that assumes it starts sourcing is silently wrong until this is implemented.
-
-**Does this block ChargeSequence?** Yes, materially. A `ChargeSequence`/`DischargeSequence` built on `BatteryOperationSequence` can be fully scaffolded (relay routing, confirmation screen, traceability, `ExecutionFrame` rendering, `SafetyMonitor` wiring) without these methods, but cannot charge/discharge anything, and critically cannot be validated end-to-end until they are real. **SMU Functional Validation (Section 32) is the correct next step, not ChargeSequence orchestration first** -- see the revised roadmap in Section 35.
+Validation history: no-load validation in `nidcpower` simulate mode (Section 36); real-hardware B1 runs are recorded in Sections 70 and 78. `SMU.cross_validate_output_state()` remains an unimplemented extension point (Section 26).
 
 ## 30. Discharge Cutoff Policy (Target vs. Safety Floor)
 
@@ -1859,13 +1880,15 @@ The system must never discharge below the active floor. This clamp is a defensiv
 
 **Why:** as of this review, `DAQ.read_all_batteries()`/`verify_zero_current()` remain unimplemented stubs (`hardware/daq.py`, confirmed from source -- see Section 8.2b/Section 29's sibling verification), per-position DAQ channel routing (`BATTERY_CHANNELS[i]["daq_voltage_ch"]`/`daq_current_ch"]`) is not approved/finalized against real NI-MAX wiring (Section 20a, `docs/TODO.md`), and Monitor Battery already established a working, validated precedent for using the DMM as a stand-in voltage source rather than blocking on DAQ mapping work.
 
-**Consequence for Charge/Discharge/Cycle development:** this work must not be blocked by DAQ mapping/wiring confirmation. Build ChargeSequence/DischargeSequence against the DMM (single shared instrument per group, exactly as `MonitorBatterySequence` already does), accepting the same known limitation Monitor Battery carries today -- `current_a` is not available from the DMM (voltage-only), so a real Charge/Discharge implementation will need its own plan for current telemetry (candidates: the SMU's own runtime measurement, once `measure()` is implemented for real -- see Section 29 -- rather than waiting on `DAQ.read_all_batteries()`).
+**Consequence for Charge/Discharge/Cycle development:** this work must not be blocked by DAQ mapping/wiring confirmation. Build ChargeSequence/DischargeSequence against the DMM (single shared instrument per group, exactly as `MonitorBatterySequence` already does), accepting the same known limitation Monitor Battery carries today -- `current_a` is not available from the DMM (voltage-only), so a real Charge/Discharge implementation will need its own plan for current telemetry (candidates: the SMU's own runtime measurement -- `measure()` is now implemented, Section 36 -- rather than waiting on `DAQ.read_all_batteries()`).
 
 **Future state, unchanged from the existing roadmap:** DAQ remains the intended final per-position telemetry architecture (voltage + current + NTC temperature, `BATTERY_CHANNELS[i]`'s three channel fields) once channel mapping is confirmed against real wiring. Migrating Monitor Battery and any Charge/Discharge/Cycle implementation built in the interim onto DAQ is tracked as a `[MUST]`-tagged, but explicitly *not currently blocking*, item in `docs/TODO.md`.
 
 ## 32. SMU Functional Validation (No Load) -- New Milestone
 
-**Purpose:** validate SMU hardware capability -- once `set_charge_mode()`/`set_discharge_mode()`/`output_enable()`/`measure()` are implemented for real (Section 29) -- before building Charge/Discharge Sequence on top of them. This is a software/hardware integration validation step, deliberately performed **without a battery and without a load**, exactly as Proto Test Execution (Section 18) validated the relay/PSU/DMM pipeline with no battery before Monitor Battery was built.
+> **Status:** the four SMU methods this milestone refers to are now implemented (Section 36) and were no-load validated in `nidcpower` simulate mode there. The "not yet implemented / current fixed-zero stub" wording below describes the pre-implementation plan.
+
+**Purpose:** validate SMU hardware capability -- once `set_charge_mode()`/`set_discharge_mode()`/`output_enable()`/`measure()` are implemented for real (done, Section 36; originally tracked in Section 29) -- before building Charge/Discharge Sequence on top of them. This is a software/hardware integration validation step, deliberately performed **without a battery and without a load**, exactly as Proto Test Execution (Section 18) validated the relay/PSU/DMM pipeline with no battery before Monitor Battery was built.
 
 **Validation scope:**
 - `set_charge_mode()` / `set_discharge_mode()` -- configuration accepted and read back correctly (mirroring `_verify_config_readback()`'s existing pattern in `source_dc_voltage_point()`).
@@ -1910,7 +1933,7 @@ The system must never discharge below the active floor. This clamp is a defensiv
 | Direct construction inside `TestExecutor.__init__` (`self._charge = ChargeCycle(hw.smu, hw.daq, self._safety, settings)`) | **REMOVE / RETIRE** | This orchestration shell -- `TestExecutor` constructing `ChargeCycle`/`DischargeCycle`/`BatteryTestSequence` directly -- is legacy-path coupling. A `ChargeSequence`/`DischargeSequence` should be constructed the same way `MonitorBatterySequence` is today (by `test.py`, given already-resolved hardware handles), not by a `TestExecutor`-equivalent. |
 | `BatteryTestSequence` coupling: `charge.run()` then `discharge.run()` always called back-to-back per channel inside one loop | **REMOVE / RETIRE** | The new Charge Sequence and Discharge Sequence must be independently invokable (the menu already implies this: separate "Charge Battery"/"Discharge Battery"/"Cycle Battery" entries) -- not hardwired to always run charge immediately before discharge in a single call. `CycleSequence` (Section 35, roadmap step 8) is where composition belongs, as a thin wrapper, not baked into each individual sequence. |
 | `data_collector.record(channel, sample)` call shape (raw `DataStorage.record()`, not `record_measurement()`/`_render_frame()`) | **REMOVE / RETIRE** | Replace with `BatteryOperationSequence`'s established pattern (`storage.record_measurement()`, `self._render_frame()`, `run_guarded()`) -- the legacy `record()`/narrow `measurements` write path predates the Milestone II schema and UI work and should not be extended further. |
-| `TestExecutor`/`BatteryTestSequence`/legacy workflow infrastructure as a whole | **RETIRE** (after Charge/Discharge/Cycle Sequence are validated on the new stack -- see Section 35 roadmap step 9, not immediately) | Do not delete yet -- `main.py` still depends on this chain and it must remain the working production path until its replacement is validated end-to-end on real hardware. |
+| `TestExecutor`/`BatteryTestSequence`/legacy workflow infrastructure as a whole | **RETIRE** (after Charge/Discharge/Cycle Sequence are validated on the new stack -- see Section 35 roadmap step 9, not immediately) | Do not delete yet -- the LEGACY `main.py` still depends on this chain. `test.py` and the Sequence stack are the production/operator path; `main.py` is not the recommended operational path. |
 
 **Migration strategy:** do not merge the two stacks wholesale. Build `ChargeSequence`/`DischargeSequence` as new classes on `BatteryOperationSequence` (preserving it as the target execution architecture, per explicit instruction), porting only the KEEP/MIGRATE logic above -- not the surrounding orchestration, which `run_guarded()`/`_render_frame()`/`hardware_for_group()` already replace, as `MonitorBatterySequence` already demonstrates. Only once Charge/Discharge/Cycle Sequence are validated against real hardware should `ChargeCycle`/`DischargeCycle`/`BatteryTestSequence`/`TestExecutor` be retired and `main.py` repointed (Section 35, roadmap step 9).
 
@@ -2798,8 +2821,8 @@ See the next subsection for where this breaks down elsewhere in the repo.
 ### Reuse assessment -- is ChargeSequence/DischargeSequence really the *only* implementation?
 
 **No -- not yet, and this is the most important finding in this review.**
-`main.py` (the actual `python main.py` production entry point, not
-`test.py`'s interactive menu) builds and runs a **second, live, independent
+`main.py` (`python main.py` -- the LEGACY entry point; `test.py` is the
+production/operator entry point) builds and runs a **second, live, independent
 charge/discharge implementation** today:
 
 ```
@@ -2833,8 +2856,9 @@ of the runtime effort, not an afterthought: either `main.py` is rewritten
 to build on `HardwareManager` + `BatteryOperationSequence` subclasses the
 same way `test.py` does (and `test_executor.py`/`battery_test.py`/
 `charge_cycle.py`/`discharge_cycle.py` are retired), or the new Runtime
-replaces `main.py` as the production entry point outright and the legacy
-files are deleted once nothing imports them. Leaving both live after the
+replaces `main.py` outright and the legacy
+files are deleted once nothing imports them. (Update: `test.py` has since been
+decided as the production entry point and `main.py` as the legacy workflow.) Leaving both live after the
 Runtime ships would permanently violate goal 2/3 as stated.
 
 ### Concurrency assessment -- does `BATTERY_GROUPS` already model hardware ownership?
@@ -3021,7 +3045,7 @@ map, or duplicate hardware map is required.
 ### Risks
 
 1. **`main.py`'s legacy `TestExecutor`/`ChargeCycle`/`DischargeCycle` path
-   is a currently-live second implementation** with weaker safety coverage
+   (LEGACY -- not the recommended operational path) is a currently-live second implementation** with weaker safety coverage
    (no reverse-polarity check) and no Milestone II traceability at all.
    Highest-priority item -- see Reuse assessment.
 2. **Shared `MAIN_DMM`/`MAIN_DAQ` across every currently-configured group**
@@ -4878,34 +4902,13 @@ run with `python -m unittest discover -s tests -v`) capturing fixes from
 this validation cycle that were previously verified only with one-off
 scratch scripts and never captured durably in the repo:
 
-- `tests/test_smu_emergency_shutdown.py` -- Section 60 above.
-- `tests/test_storage_measurement_scoping.py` -- `get_first_measurement()`'s
-  `NTC_PRECHECK` exclusion (Section 57; including the corrected root
-  cause -- the pre-check row's `voltage_v` holds a real, non-NULL raw NTC
-  divider reading, not `NULL`, so exclusion must key on `phase_detail`,
-  not column-nullness alone), `get_recent_events(channel=...)`'s
-  channel-scoping (Section 57), and `get_measurements(recent_limit=...)`'s
-  ordering/limit behavior (Section 55).
-- `tests/test_cancellation.py` -- the SIGINT-before-`connect_all()`
-  ordering fix (Section 56), verified via the same source-inspection
-  technique used when the fix was originally confirmed live, across all
-  six `test.py`/`main.py` entry points; `install_sigint_handler()`'s and
-  `CancellationToken.check()`'s `[SHUTDOWN-TRACE]` logging.
-- `tests/test_group_validation.py` -- `validate_group_test_config()`
-  behavior for B1's current config (Section 59), plus the negative cases
-  (a setpoint exceeding the battery ceiling, the SMU capability ceiling,
-  or the discharge safety floor must always raise before any hardware is
-  touched) -- the exact class of mistake the SB-ceiling/HUB-migration
-  review caught mid-cycle.
-- `tests/test_ntc_config.py` -- the B1 NTC migration to
-  `MAIN_DAQ`/`Dev1`/`ai0`-`ai7` (Section 58), including a guard against
-  reintroducing the `ai16`-`ai23` assumption that was found and corrected.
-- `tests/test_orchestration.py` -- Section 62 below.
-- `tests/test_execution_plan.py`, `test_worker_lifecycle.py`,
-  `test_supervisor.py`, `test_reporting.py`, `test_main_show_topology.py`
-  -- Section 63 below.
-- `tests/test_smu_post_isolation_zeroing.py`, `test_safety_monitor_shutdown.py`,
-  `test_post_isolation_zeroing_ordering.py` -- Section 68 below.
+Discover and run the full suite with:
+
+```
+python -m unittest discover -s tests -v
+```
+
+The list of test modules is deliberately not enumerated here -- it is not exhaustive and drifts as tests are added; use the discovery command above (or `ls tests/`) for the current set. Examples of what the suite captures: Section 60 shutdown retry (`test_smu_emergency_shutdown.py`), Sections 55/57 storage scoping, Section 56 SIGINT ordering across the `test.py`/`main.py` entry points, Section 59/70 group-config validation, Section 58 NTC config, Section 62-63 orchestration modules, Section 68 post-isolation zeroing.
 
 **Gotcha found and worked around:** `test.py:28` calls
 `logging.disable(logging.CRITICAL)` at import time (a deliberate,
@@ -4917,7 +4920,7 @@ log records. Fixed via a shared `tests/_logging_helpers.py::
 reenable_logging_for_this_test()` helper that any log-asserting test calls
 for itself (via `addCleanup`), rather than relying on file-import order.
 
-## 62. Future Architecture: Configuration-Driven Multi-Group Execution
+## 62. Future Architecture: Configuration-Driven Multi-Group Execution (read-only groundwork CURRENT; multi-group runtime PLANNED, not wired)
 
 **FUTURE PLANNED ARCHITECTURE, with a CURRENT IMPLEMENTATION of its
 read-only foundation layer only.** Nothing described here changes when or
@@ -5087,7 +5090,7 @@ implementation, a Reporting layer, and one read-only `main.py`
 integration point -- all still read-only/hardware-free, deliberately
 narrower than the "must wait" items above.
 
-## 63. Future Architecture: Execution Planning, Worker Lifecycle, Supervisor Interface, Reporting, and the main.py Integration Seam
+## 63. Future Architecture: Execution Planning, Worker Lifecycle, Supervisor Interface, Reporting, and the main.py Integration Seam (read-only modules CURRENT; real worker/supervisor runtime PLANNED)
 
 **FUTURE PLANNED ARCHITECTURE, with a CURRENT IMPLEMENTATION of four more
 read-only/hardware-free modules plus one deliberately narrow, read-only
@@ -5236,6 +5239,8 @@ where Section 62 already put it: waiting for Charge/Discharge/Cycle
 validation to finish first.
 
 ### Planned migration path -- from today's validation workflow to a future production `main.py`
+
+> Note: `test.py` is the production/operator entry point today; `main.py` is the legacy workflow. "Production `main.py`" below is a planned future shape, not the current state.
 
 1. **Today (implemented):** `main.py` drives the legacy `TestExecutor`
    path for validation; `--show-topology` is a side door that reports on
@@ -6467,7 +6472,7 @@ the feature. A new test,
 `test_production_mode_currently_rejects_b1s_real_config`, documents the
 real, current consequence above. Full suite: 170/170 passing.
 
-## 71. Future Architecture: Configurable Charge Modes
+## 71. Future Architecture: Configurable Charge Modes (validation layer CURRENT; CV charge mode PLANNED, rejected by the validator today)
 
 **FUTURE PLANNED ARCHITECTURE, with a CURRENT IMPLEMENTATION of its
 validation-layer groundwork only.** This section follows a design review
@@ -6602,7 +6607,7 @@ explicit `CC_CV` accepted, `CV` rejected with the "not yet implemented"
 message, and unrecognized/wrong-type values rejected. Full suite:
 179/179 passing (170 prior + 9 new).
 
-## 72. Future Architecture: Battery Sense Routing
+## 72. Future Architecture: Battery Sense Routing (design + B1 live wiring CURRENT; other groups PLANNED -- see Section 73)
 
 **FUTURE PLANNED ARCHITECTURE, now with a CURRENT IMPLEMENTATION that
 includes real live wiring for B1.** Today, B1's DMM is routed through a
@@ -9248,7 +9253,7 @@ Permanent register of known gaps. IDs are stable and referenced from other secti
 | S-1 | Relay welded / stuck-closed detection, SMU/DMM cross-validation, isolation check, independent relay verification | Postponed by decision. Not implemented |
 | S-2 | Relay/SMU readback reflects commanded, not physical, state | Unverified on hardware |
 | S-3 | Startup sweep does not block on an unreachable device in PRODUCTION (log + PARTIAL only); `SYSTEM_MODE` affects only the log level | Behavior differs from documentation of intent |
-| S-4 | `main.py` (legacy `TestExecutor` path) has no startup sweep, uses a single hard-wired Numato config, and no watchdog/heartbeat/frozen supervision | Unscoped; decide whether `main.py` is production or legacy |
+| S-4 | `main.py` (legacy `TestExecutor` path) has no startup sweep, uses a single hard-wired Numato config, and no watchdog/heartbeat/frozen supervision | Decided: `main.py` is LEGACY and not the recommended operational path; `test.py` is the production entry point. Open: retire or guard `main.py` |
 | S-5 | Watchdog/heartbeat/frozen not in Monitor Battery Scan, Proto Test, `test.py` diagnostic loops, legacy `TestExecutor` | Open |
 | S-6 | No explicit timeouts on NI-DCPower, NI-DMM, NI-DAQmx calls | Open (watchdog is the only bound) |
 | S-7 | Second Ctrl+C ignored; no escalation | Open |
@@ -9361,3 +9366,73 @@ SMU regulation voltage (CC/CV): SMU output terminals (local sense) = V_bat + I*(
 **Consequence:** EOC/EOD/safety are evaluated on battery-side voltage, so path drops do not stop a run early. The CC/CV phase is regulated at the PSU side, so with series resistance the SMU clamps earlier than the battery reaches the target (earlier loss of CC, EOC later or timeout). A ~0.8 ohm path resistance was characterized in an earlier B1 run (see Section 69/72 notes, bench-derived, not re-measured); `(smu_measured_v - dmm_measured_v) / current_a` from stored data gives the live value.
 
 **Not verified from the repository (bench items):** where the DMM LO lands (`V-` power return vs the isolated measurement `GND`); how the DMM is routed to the active position (a single `sense_channel` serves all 8 B1 positions); the end-to-end physical wiring between the `JSx` header and the relay/DMM. The "pre-fuse tap" statement is the PCB design intent as documented, not an end-to-end bench measurement.
+
+## 88. Startup Sweep Policy, Selectable EOC Voltage Source, NTC Loss Policy (CURRENT IMPLEMENTATION)
+
+Three decision points were made configurable. In every case the DEFAULT reproduces the behavior that existed before.
+
+### 88.1 Startup Safety Sweep by mode (`test_control/safety_sweep.py`, `config/system_mode.py`, `utils/startup_faults.py`)
+
+- Relay matrices are swept FIRST, then SMUs, so batteries are isolated before an SMU that cannot be verified off is dealt with. A fault on one device never skips the remaining devices.
+- A device that is merely missing/unreachable is tolerated in every mode (logged at the mode's `hardware_failure_log_level`).
+- A device that connected but failed verification is always persisted, shown on the SAFETY FAULT screen and acknowledged by the operator (Enter; in a non-interactive run `input()` hits EOF, which is swallowed, so the acknowledgement is automatic).
+- `ModePolicy.block_startup_on_sweep_fault`: PRODUCTION = True -> `SafetyFaultBlocked` is raised AFTER every device was swept (hard stop, `test.py` exits 1). DEVELOPMENT / VALIDATION = False -> each fault is recorded in `utils/startup_faults.py`, the banner "BLOCKED: ..." is printed and the application continues.
+- Soft block: `utils/group_hardware.py::resolve_group_hardware()` (the one place every workflow resolves a group) refuses a group whose SMU, relay matrix or sense-routing matrix is on the recorded list, before any hardware is touched. A faulted relay matrix blocks EVERY group on that matrix (a relay possibly latched closed can parallel batteries with any other closed relay on the same matrix); the sense matrix is separate from the position matrix.
+- Limits: it is a record, not a driver quarantine. The authoritative re-verification still happens on every `HardwareManager.connect_all()`. The record can be stale after a repair until the application is restarted. Diagnostics that use bare drivers (SMU/relay validation menus) are not blocked by it. The sweep closes the SMU session even when output could not be verified OFF (unlike `disconnect_all()`).
+- Related shutdown-order fixes: `HardwareManager.disconnect_all()` now persists a safety fault immediately but shows the blocking operator screen only AFTER the relay was opened and the sessions disconnected (the screen helpers never raise); `main.py` keeps its SIGINT handler installed through `disconnect_all()`.
+
+### 88.2 Selectable EOC voltage source (`utils/test_options.py`, `ChargeSequence`)
+
+`test_setpoints["eoc_voltage_source"]`: `"dmm"` (default, not declared by any group) or `"smu"`. Only the end-of-charge comparison `source_v >= charge_voltage_v and abs(i) <= CHARGE_CUTOFF_A` changes. Safety limits, polarity check, frozen-signal check, logging and battery-removal detection always use the DMM. `"smu"` uses the voltage `smu.measure()` already returns each sample (no extra hardware read): with sense LOCAL, the voltage at the SMU terminals, which is what the SMU regulates, so in CV it satisfies the voltage test by construction and EOC reduces to the current criterion. An unknown value is a `GroupConfigurationError` before any hardware is touched. No margin option or compensation exists by design.
+
+Known limits of `"smu"`: a removed battery looks like a completed charge (voltage held at compliance, current to 0) and the removal detector only recognises it after a CC phase at >= 50 % of the commanded current, which B1's resistance-clamped CC may never show; the ADC reading of a regulated voltage can sit a few mV under the setpoint. Not used by any group today.
+
+### 88.3 NTC loss policy (`utils/test_options.py`, `ChargeSequence`/`DischargeSequence`)
+
+`Settings.NTC_LOSS_POLICY` (default `"warn"`) and `NTC_LOSS_MAX_CONSECUTIVE` (10), overridable per group via `test_setpoints["ntc_loss_policy"]` / `["ntc_loss_max_consecutive"]`. Policies: `warn` (keep running, today's behavior), `stop_after_n` (abort after N consecutive bad samples), `abort` (first bad sample). Only a loss AFTER the NTC was seen working in the run counts (a battery with no NTC from the start is the pre-check's concern). An abort raises `NTCLossError` (a `SafetyViolationError`: standard safety shutdown, StopReason SAFETY_VIOLATION). With `warn` the code path runs every sample and never raises. Unchanged: NTC loss logs one WARNING per state transition. Note: the frozen-signal detector (`FROZEN_NTC_SAMPLES`/`EPSILON`) can still abort on an NTC reading stuck at an identical value; those thresholds are uncalibrated.
+
+### 88.4 Other
+
+- `validate_group_test_config` compares `SYSTEM_MODE` through `parse_system_mode` (a lowercase "production" no longer bypasses the validation-timeout gate).
+- Forensic export (`DataStorage.open_for_forensic_export`) opens a database that has a non-empty `-wal` file without `immutable=1`, so rows not yet checkpointed (what a crash leaves) are no longer omitted; cleanly closed databases keep `immutable=1` (no new files).
+- `scripts/path_resistance.py <run_id>`: read-only estimate of the SMU-terminal-to-DMM-tap series resistance from stored `smu_measured_v`/`dmm_measured_v`/`current_a`.
+- Tests: `tests/test_decision_options.py`, `tests/test_startup_safety_sweep.py`, `tests/test_post_workflow_safety_sweep.py`.
+
+---
+
+## 89. Guided Operator Workflow (main.py) (CURRENT IMPLEMENTATION)
+
+`main.py` is a thin entry point: parse arguments, `setup_logging(Settings, console=False)`, `sys.exit(run_guided_session(...))`. The workflow is `test_control/guided_session.py`; it contains no hardware, executor, charge, discharge or monitor logic and does not import `test.py` or the legacy `TestExecutor`.
+
+```
+Startup Safety Sweep (run_startup, global)        -> Startup Safety Summary
+Hardware Availability Summary                     -> Press ENTER to continue
+Select group once (+ Hardware Summary confirm)    -> run_presence_check -> Battery Presence Check screen
+run_ntc_check                                     -> NTC Check screen
+Execute Test (placeholder)                        -> Session Summary
+```
+
+- Shared modules: `startup_flow.py` (`run_startup`), `preflight.py` (`collect_preflight`, silent), `operator_prompts.py`, `group_checks.py` (steps 2-3), `group_scans.py` (cores, called with `verbose=False` so only the guided screens show), `hardware_availability.py` (data: relay matrices and SMUs from the sweep, DMM/DAQ NOT_CHECKED, per-group READY/NOT_READY), renderers `scan_views.py` (presence, NTC) and `session_views.py` (banner, startup, availability, placeholder, session summary), data classes `step_results.py` (`StepResult`, `SessionSummary`).
+- Group readiness: a group is NOT_READY when its relay matrix, sense matrix or SMU was unreachable or blocked by the sweep. If no group is ready: PRODUCTION ends the session before any prompt (exit 1); DEVELOPMENT/VALIDATION run the limited workflow (Section 89.2). `resolve_group_hardware()` remains the authoritative refusal.
+- Operator/log separation: operator screens use `print`; logging goes to `Settings.LOG_FILE` only (`data/logger.setup(console=False)`). `test.py` keeps `logging.disable(CRITICAL)` and its own console.
+- Exit codes: 0 completed, 1 failed/blocked (config error, PRODUCTION sweep block, PRODUCTION with no ready group, group not selected, presence step failed, no battery present, NTC scan did not complete, unexpected error), 2 completed with warnings or limited functionality (reversed polarity, positions without a reading, NTC sensors in fault, limited workflow), 3 cancelled by the operator (Ctrl+C at a prompt or in a step).
+- `--channels` is deprecated: a notice is printed and the value is ignored. `--dry-run` runs the offline pre-flight only; `--show-topology` is the unchanged read-only report.
+- Not implemented: step 4 (Execute Test). When it is, the NTC warning policy and reversed-polarity positions must gate it. Each step still creates its own run summary (no session identifier links them).
+- Retired/bypassed in `main.py`: `HardwareManager` + `TestExecutor.run(channels)` path, `ResultManager` report generation, legacy exit codes 2/3 meaning. The modules remain in the repository.
+- Tests: `tests/test_guided_session.py`; `tests/test_main_show_topology.py` and `tests/test_cancellation.py` retargeted.
+
+### 89.1 Status and decisions (2026-10-31)
+
+- Exit codes are fixed by the owner: 0 success, 1 failure/blocked, 2 success with warnings, 3 operator cancellation. Do not collapse warnings into 0.
+- P4 (retiring the legacy `TestExecutor` path) is ON HOLD. `main.py` must first be validated on the rack in DEVELOPMENT, VALIDATION and PRODUCTION (startup sweep messages, availability summary, group readiness, ENTER flow, group selection, presence and NTC results, console experience). The legacy code stays as a fallback; no further cleanup unless rack testing finds a real issue.
+- Known limitation: DMM and DAQ are NOT CHECKED at startup, so a group can be READY and still fail the presence step (reported as FAILED, exit 1). The presence step reads the DMM without sense routing on B1 (open item M-3, rack validation).
+
+### 89.2 Limited workflow in DEVELOPMENT/VALIDATION (CURRENT IMPLEMENTATION)
+
+Trigger (both conditions): ZERO ready groups AND `ModePolicy.allow_limited_workflow` (`config/system_mode.py`: True for DEVELOPMENT and VALIDATION, False for PRODUCTION). Nothing else triggers it; every other failure keeps its exit code (operator cancel -> 3, DMM failure in the presence step -> 1, NTC scan failure -> 1, PRODUCTION with no ready group -> 1).
+
+Flow: startup summary -> availability summary (each group NOT READY with its reasons) -> "LIMITED WORKFLOW: no group is ready -- hardware steps will not run." -> `Press ENTER to continue...` (Ctrl+C = exit 3) -> Battery Presence Check = SKIPPED and NTC Check = SKIPPED (status `step_results.SKIPPED`, reason shown by the same renderers) -> Execute Test = NOT EXECUTED with the reason -> Session Summary `COMPLETED WITH WARNINGS` -> exit 2. No group is selected, no hardware step runs, and no demo data is shown in `main.py` (demo data belongs only to test.py's UI Test, option 14); only real states are displayed.
+
+Implementation: `guided_session._limited_workflow()`; `SKIPPED` handled in `scan_views._step_state` and `session_views._step_line`; `render_execute_placeholder(out, reason=None)`. Tests: `tests/test_guided_session.py` (DEVELOPMENT, VALIDATION, PRODUCTION strict, cancel, no demo data, trigger only on zero ready groups).
+
+Note: the sweep tolerates a merely missing device in every mode, so PRODUCTION on a machine without hardware reaches the availability summary (sweep PARTIAL) and then ends FAILED (exit 1) instead of being stopped at startup.

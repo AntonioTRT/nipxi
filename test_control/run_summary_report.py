@@ -251,3 +251,23 @@ def render_run_summary(run: dict, storage=None) -> None:
         print(f"(no summary section defined for test_type={_fmt(test_type)})")
 
     print("=" * 60)
+
+
+def print_post_run_summary(storage):
+    """
+    Print the generic Run Summary for the run `storage` just finished --
+    the SAME renderer (test_control/run_summary_report.py::
+    render_run_summary()) used by the "Last Test Summary" menu entry and
+    Database Tools' "View Latest Run" screen. Called after the safe-
+    shutdown sequence completes, while `storage` is still open, so the
+    per-relay Monitor Battery Scan breakdown (queried from `measurements`)
+    and the Group lookup (queried from `event_log`) are available. No-op
+    (prints nothing) if no run_summary row exists for this run_id, which
+    should not happen in practice -- start_run_summary() is always called
+    before any of these sequences run.
+    """
+    run = storage.get_run_summary(storage.run_id)
+    if run is None:
+        return
+    print()
+    render_run_summary(run, storage=storage)

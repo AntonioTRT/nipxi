@@ -114,6 +114,14 @@ class MeasurementFrozenError(DMMMeasurementLostError):
     """
 
 
+class NTCLossError(SafetyViolationError):
+    """
+    A battery's NTC was lost mid-run and the group's ntc_loss_policy
+    ("stop_after_n"/"abort", see utils/test_options.py) requires the run to
+    stop. Never raised with the default "warn" policy.
+    """
+
+
 class StorageFailureError(SafetyViolationError):
     """
     Persisting test data failed (database write error, disk full, or free

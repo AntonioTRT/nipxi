@@ -174,6 +174,14 @@ class Settings:
     # DMM_MEASUREMENT_RECOVERED if it had previously failed at least once.
     DMM_MEASUREMENT_MAX_CONSECUTIVE_FAILURES = 3
 
+    # NTC loss policy (utils/test_options.py): what a Charge/Discharge run does when the
+    # battery's NTC stops working mid-run. "warn" = keep running (the behavior before this
+    # setting existed); "stop_after_n" = abort after NTC_LOSS_MAX_CONSECUTIVE consecutive bad
+    # samples; "abort" = abort on the first bad sample. A group may override both in its
+    # test_setpoints (ntc_loss_policy / ntc_loss_max_consecutive).
+    NTC_LOSS_POLICY          = "warn"
+    NTC_LOSS_MAX_CONSECUTIVE = 10
+
     # -------------------------------------------------------------------------
     # Energized-operation supervision (Charge/Discharge/Monitor Battery):
     # periodic safety checks run once per sampling iteration by

@@ -11,6 +11,13 @@ the bottom, with a pointer to where the real documentation lives
 
 ## Remaining Work
 
+### Guided operator workflow (main.py) -- see docs/architecture.md Section 89
+
+- [ ] [MUST] Rack-validate `python main.py` in DEVELOPMENT, VALIDATION and PRODUCTION: Startup Safety Sweep messages, Hardware Availability Summary, group readiness (blocked / missing / partial hardware), ENTER flow, group selection, presence results, NTC results, console experience. The limited workflow (no ready group, DEVELOPMENT/VALIDATION, exit 2) is implemented and unit-tested (Section 89.2). Includes open items M-3 (presence/Monitor read the DMM without sense routing on B1) and H-5.
+- [ ] Execute Test (step 4) in the guided flow: placeholder only today. When implemented, NTC-incomplete and reversed-polarity positions must gate it; decide a session identifier linking the per-step run summaries.
+- [ ] UI Test (test.py option 14) demos with demo data for the guided screens (P2), reusing `scan_views.py`/`session_views.py`.
+- [ ] P4 -- retire the legacy `TestExecutor`/`BatteryTestSequence`/`ChargeCycle`/`DischargeCycle` path: ON HOLD until the rack validation above is done. Keep the legacy code and compatibility until then; `--channels` is deprecated (ignored with a notice) and stays during the migration period.
+
 ### Hardware drivers / PXI rack
 
 - [ ] `TEMP_MODULE` (PXIe-4353, slot 15) has no real driver, and now has no
@@ -151,7 +158,9 @@ the bottom, with a pointer to where the real documentation lives
   Validated with mocked hardware only (happy path + safety-abort path) --
   physical rack validation remains open, see below.
 - [ ] **[PRIORITY 8 -- see docs/architecture.md Section 35]** Cycle Battery
-  -- still a Run Main Test submenu placeholder. Implement `CycleSequence` as
+  -- (SUPERSEDED: `CycleSequence` is implemented, architecture.md Section 67 /
+  `test.py::_run_cycle_battery()`; remaining item is hardware validation.)
+  Originally: a Run Main Test submenu placeholder. Implement `CycleSequence` as
   a thin composition of `ChargeSequence` -> rest -> `DischargeSequence`
   (both now real, see above) -- not a third independent state machine, and
   not hardwired charge-then-discharge coupling like the legacy
@@ -568,7 +577,7 @@ the bottom, with a pointer to where the real documentation lives
 ### Safety follow-ups (full register: `docs/architecture.md` Section 85.9)
 
 - [ ] [HIGH] Startup sweep: an unreachable device is only logged/PARTIAL in every mode, including PRODUCTION (S-3). Decide and enforce.
-- [ ] [HIGH] Decide whether `main.py` is production or legacy; it has no startup sweep, no supervision and a single hard-wired Numato config (S-4).
+- [ ] [HIGH] DECIDED: `test.py` is the production/operator entry point and `main.py` is LEGACY (no startup sweep, no polarity verification, no supervision, single hard-wired Numato config; S-4). Open: retire or guard `main.py` so it cannot be mistaken for the operational path.
 - [ ] [HIGH] Bench-validate: console close/Ctrl+Break/SIGTERM against a real relay + SMU, heartbeat on a real Numato TCP drop, watchdog with a hung NI call (S-15).
 - [ ] [HIGH] Explicit timeouts on NI-DCPower / NI-DMM / NI-DAQmx calls (S-6).
 - [ ] [HIGH] POSTPONED by decision: relay welded/stuck-closed detection, SMU/DMM cross-validation, isolation check, independent relay verification (S-1, S-2).
@@ -775,7 +784,8 @@ first real-rack hardware bring-up milestone record.
   re-read in full and its status (only `output_disable()`/`verify_output_
   disabled()`/`emergency_output_off()`/`source_dc_voltage_point()` real;
   `set_charge_mode()`/`set_discharge_mode()`/`output_enable()`/`measure()`
-  still stubs) confirmed unchanged from the prior architecture review, not
+  stubs at that time -- SUPERSEDED, implemented later: architecture.md
+  Section 36) confirmed unchanged from the prior architecture review, not
   assumed. Fixed a real, previously-undocumented-as-such gap:
   `DischargeCycle.run()` now resolves a discharge TARGET (cycle objective,
   `DISCHARGE_CUTOFF_V`/battery_cfg) separately from the battery's safety

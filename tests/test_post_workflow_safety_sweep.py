@@ -31,14 +31,23 @@ class DisconnectAllSafetyFaultEscalationTests(unittest.TestCase):
         src = inspect.getsource(hardware_manager.HardwareManager.disconnect_all)
         lines = src.splitlines()
         smu_fail_idx = _first_index(lines, "if not smu_output_verified_safe:")
-        report_idx = _first_index(lines, "report_safety_fault(")
-        display_idx = _first_index(lines, "display_safety_fault_screen(")
-        ack_idx = _first_index(lines, "acknowledge_safety_fault(")
+        persist_idx = _first_index(lines, "self._persist_fault(")
+        escalate_idx = _first_index(lines, "self._escalate_fault(")
+        relay_open_idx = _first_index(lines, "self._relay.open_all()")
         self.assertIsNotNone(smu_fail_idx)
-        self.assertIsNotNone(report_idx)
-        self.assertIsNotNone(display_idx)
-        self.assertIsNotNone(ack_idx)
-        self.assertLess(smu_fail_idx, report_idx)
+        self.assertIsNotNone(persist_idx)
+        self.assertIsNotNone(escalate_idx)
+        self.assertIsNotNone(relay_open_idx)
+        self.assertLess(smu_fail_idx, persist_idx)
+        # The operator screen (blocks on input) is deferred until AFTER the relay was opened.
+        self.assertLess(relay_open_idx, escalate_idx)
+        # The helpers persist, display, then acknowledge -- in that order.
+        helper_src = (inspect.getsource(hardware_manager.HardwareManager._persist_fault)
+                      + inspect.getsource(hardware_manager.HardwareManager._escalate_fault))
+        hl = helper_src.splitlines()
+        report_idx = _first_index(hl, "report_safety_fault(")
+        display_idx = _first_index(hl, "display_safety_fault_screen(")
+        ack_idx = _first_index(hl, "acknowledge_safety_fault(")
         self.assertLess(report_idx, display_idx)
         self.assertLess(display_idx, ack_idx)
 
@@ -46,9 +55,9 @@ class DisconnectAllSafetyFaultEscalationTests(unittest.TestCase):
         src = inspect.getsource(hardware_manager.HardwareManager.disconnect_all)
         lines = src.splitlines()
         relay_fail_idx = _first_index(lines, "relay.open_all() failed during shutdown")
-        report_calls = [i for i, line in enumerate(lines) if "= report_safety_fault(" in line]
+        report_calls = [i for i, line in enumerate(lines) if "self._persist_fault(" in line]
         self.assertIsNotNone(relay_fail_idx)
-        self.assertEqual(len(report_calls), 2, "expected one report_safety_fault() call for SMU, one for relay")
+        self.assertEqual(len(report_calls), 2, "expected one _persist_fault() call for SMU, one for relay")
         self.assertTrue(any(i > relay_fail_idx for i in report_calls))
 
     def test_safety_fault_helpers_are_imported(self):
